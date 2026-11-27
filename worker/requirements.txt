@@ -3,3 +3,4 @@ google-genai>=3.6
 edge-tts>=7.3
 numpy>=1.26
 requests>=2.31
+# torch + demucs (voice remover) are installed by the workflow

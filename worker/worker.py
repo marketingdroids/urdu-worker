@@ -14,7 +14,7 @@ Environment variables:
   API_URL         https://yourdomain.com/studio   (no trailing slash)
   WORKER_TOKEN    same value as worker_token in config.php
   GEMINI_API_KEY  free key from https://aistudio.google.com/apikey
-  GEMINI_MODEL    optional, default gemini-flash-latest
+  GEMINI_MODEL    optional, default gemini-3.8-flash
   YTDLP_COOKIES   optional, contents of a cookies.txt file (helps with Instagram/Facebook/YouTube blocks)
   MAX_JOBS        optional, how many videos per run (default 10)
 
@@ -391,6 +391,38 @@ def build_dub(segments, voice, duration, work):
     return out
 
 
+# ---------------------------------------------------------------- remove the original voice
+def ensure_demucs():
+    try:
+        import demucs  # noqa: F401
+        return True
+    except ImportError:
+        log("Installing the voice remover (first time only)")
+        cmds = [[sys.executable, "-m", "pip", "install", "-q", "torch", "--index-url",
+                 "https://download.pytorch.org/whl/cpu"],
+                [sys.executable, "-m", "pip", "install", "-q", "demucs"]]
+        for c in cmds:
+            if subprocess.run(c).returncode != 0:
+                return False
+        return True
+
+
+def remove_voice(src, work):
+    """Return a WAV of the original music and sound effects with the voice removed, or None."""
+    if not ensure_demucs():
+        return None
+    orig = work / "orig.wav"
+    run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "2", "-ar", "44100", str(orig)])
+    log("Removing the original voice (keeps music and effects)")
+    r = subprocess.run([sys.executable, "-m", "demucs", "-n", "htdemucs", "--two-stems", "vocals",
+                        "-o", str(work / "sep"), "-j", "2", str(orig)], capture_output=True, text=True)
+    out = work / "sep" / "htdemucs" / "orig" / "no_vocals.wav"
+    if r.returncode != 0 or not out.exists():
+        log("Voice remover failed, using Urdu voice only:", (r.stderr or "")[-500:])
+        return None
+    return out
+
+
 # ---------------------------------------------------------------- final video
 def write_srt(segments, path):
     lines = []
@@ -404,14 +436,18 @@ def write_srt(segments, path):
     return n > 0
 
 
-def render(src, info, dub, has_subs, logo, settings, work):
+def render(src, info, dub, has_subs, logo, settings, work, music=None):
     w, h = info["width"] or 1280, info["height"] or 720
     inputs = ["-i", str(src)]
     idx = 1
-    dub_idx = logo_idx = None
+    dub_idx = logo_idx = music_idx = None
     if dub:
         inputs += ["-i", str(dub)]
         dub_idx = idx
+        idx += 1
+    if dub and music:
+        inputs += ["-i", str(music)]
+        music_idx = idx
         idx += 1
     if logo:
         inputs += ["-loop", "1", "-i", str(logo)]
@@ -422,8 +458,9 @@ def render(src, info, dub, has_subs, logo, settings, work):
     v = "[0:v]"
     if has_subs:
         size = int(settings.get("subtitle_size") or 14)
+        align = 6 if settings.get("subtitle_position") == "top" else 2  # SSA numbering: 6 = top centre
         style = (f"FontName=DejaVu Sans,Fontsize={size},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-                 f"BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=0,MarginV=28,Alignment=2")
+                 f"BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=0,MarginV=28,Alignment={align}")
         fc.append(f"{v}subtitles=subs.srt:force_style='{style}'[vs]")
         v = "[vs]"
     if logo_idx is not None:
@@ -442,7 +479,12 @@ def render(src, info, dub, has_subs, logo, settings, work):
         fc[-1] = fc[-1].rsplit("[", 1)[0] + "[vout]"
 
     bg = float(settings.get("bg_volume") or 0)
-    if dub_idx is not None and info["has_audio"] and bg > 0:
+    if music_idx is not None:
+        mv = min(1.0, max(0.05, float(settings.get("music_volume") or 0.5)))
+        fc.append(f"[{music_idx}:a]volume={mv:.3f}[bg]")
+        fc.append(f"[bg][{dub_idx}:a]amix=inputs=2:duration=first:normalize=0[aout]")
+        amap = "[aout]"
+    elif dub_idx is not None and settings.get("bg_mode") == "faint" and info["has_audio"] and bg > 0:
         fc.append(f"[0:a]volume={bg:.3f}[bg]")
         fc.append(f"[bg][{dub_idx}:a]amix=inputs=2:duration=first:normalize=0[aout]")
         amap = "[aout]"
@@ -487,7 +529,10 @@ def process(job, settings):
 
         dub = build_dub(segments, settings.get("voice") or "ur-PK-AsadNeural", info["duration"], work) \
             if any(s["ur"] for s in segments) else None
-        has_subs = write_srt(segments, work / "subs.srt")
+        has_subs = write_srt(segments, work / "subs.srt") if job.get("subtitles", True) else False
+        music = None
+        if dub and info["has_audio"] and (settings.get("bg_mode") or "music") == "music":
+            music = remove_voice(src, work)
 
         logo = None
         if settings.get("logo_url"):
@@ -497,7 +542,7 @@ def process(job, settings):
             logo.write_bytes(r.content)
 
         log("Rendering video")
-        final, thumb = render(src, info, dub, has_subs, logo, settings, work)
+        final, thumb = render(src, info, dub, has_subs, logo, settings, work, music)
 
         log("Writing captions")
         caps = make_captions(client, meta, segments, settings, job.get("note"))
