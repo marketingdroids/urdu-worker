@@ -225,21 +225,36 @@ Rules:
 - Skip music, noise and silence. If there is no speech at all, return {{"segments": []}}.
 {extra}"""
 
-CAPTIONS_PROMPT = """You write social media copy for a Pakistani Urdu page that posts Urdu-dubbed versions of videos.
+CAPTIONS_PROMPT = """You write social media copy for a page that posts Urdu-dubbed versions of videos
+for viewers in Pakistan and the Urdu-speaking world. Your job is to make each post rank well in search
+and get clicks.
 
 Original title: {title}
 Original creator: {uploader}
+Format: {fmt}
 What the video says (English):
 {transcript}
 {extra}
-Write fresh, engaging copy in Urdu script (a few English keywords are fine for search). Do not copy the original title word for word.
+LANGUAGE: {lang}
+
+Rules:
+- Do not copy the original title word for word. Write a fresh, curiosity-driven title.
+- Put the strongest search keywords (the topic, people, places, brands) early in the title and the first line of the description.
+- Mention naturally that this is in Urdu (e.g. "in Urdu", "Urdu dubbed"), because people search for that.
+- {short_rules}
 Return ONLY JSON:
 {{
-  "yt_title": "catchy YouTube title in Urdu, max 90 characters, no emojis at the start",
-  "yt_description": "YouTube description in Urdu: 2-3 short paragraphs summarising the video, then 3-5 hashtags on the last line",
-  "yt_tags": ["10-15 search tags, mix of Urdu and English"],
-  "ig_caption": "Instagram Reel caption in Urdu: a strong hook line, 2-4 short lines, a call to action (follow/save/share), a few emojis, then 10-15 hashtags mixing Urdu and English"
+  "yt_title": "YouTube title, max {title_max} characters, no emoji at the start",
+  "yt_description": "YouTube description: first line is a keyword-rich summary, then 1-2 short paragraphs, then 3-5 hashtags on the last line",
+  "yt_tags": ["12-18 search tags: specific topic keywords first, then broader ones, plus Urdu-related ones like 'urdu', 'in urdu'"],
+  "ig_caption": "Instagram Reel caption: a strong hook line, 2-4 short lines, a call to action (follow/save/share), a few emojis, then 10-15 hashtags"
 }}"""
+
+CAPTION_LANG = {
+    "en": "Write everything in English. Hashtags in English (you may add #urdu).",
+    "both": "Write in English, then add ONE short Urdu line (Urdu script) after the first line of the description and after the hook of the Instagram caption. Title and tags in English.",
+    "ur": "Write in Urdu script. A few English keywords are fine for search, and tags should mix Urdu and English.",
+}
 
 
 def transcribe(client, audio_path, duration, work, note):
@@ -287,11 +302,18 @@ def transcribe(client, audio_path, duration, work, note):
     return segments
 
 
-def make_captions(client, meta, segments, settings, note):
+def make_captions(client, meta, segments, settings, note, is_short=False):
     transcript = " ".join(s["en"] for s in segments)[:6000] or "(no speech, use the title)"
     extra = f"\nThe page owner asked for this change: {note}\n" if note else ""
+    lang = settings.get("caption_language") or "en"
     data = gemini_json(client, CAPTIONS_PROMPT.format(
-        title=meta["title"], uploader=meta["uploader"] or "unknown", transcript=transcript, extra=extra), "captions")
+        title=meta["title"], uploader=meta["uploader"] or "unknown", transcript=transcript, extra=extra,
+        lang=CAPTION_LANG.get(lang, CAPTION_LANG["en"]),
+        fmt="YouTube Short / vertical Reel (under 3 minutes)" if is_short else "regular YouTube video",
+        short_rules=("This is a YouTube Short: keep the title short and punchy (under 60 characters) and include "
+                     "#Shorts in the description hashtags." if is_short else
+                     "This is a regular YouTube video: the title can be descriptive."),
+        title_max=60 if is_short else 90), "captions")
     if not isinstance(data, dict):
         data = {}
     tags = data.get("yt_tags") or []
@@ -300,9 +322,19 @@ def make_captions(client, meta, segments, settings, note):
     yt_desc = str(data.get("yt_description", "")).strip()
     ig = str(data.get("ig_caption", "")).strip()
 
+    title = str(data.get("yt_title", "")).strip() or meta["title"]
+    if is_short:
+        if "#shorts" not in title.lower() and len(title) <= 91:
+            title = f"{title} #Shorts"
+        if "#shorts" not in yt_desc.lower():
+            yt_desc = (yt_desc + " #Shorts").strip()
+        if "shorts" not in [str(t).strip().lower().lstrip("#") for t in tags]:
+            tags = list(tags) + ["shorts"]
+
     credit = ""
     if settings.get("credit_original") and meta["uploader"]:
-        credit = f"🎬 اصل ویڈیو / Original: {meta['uploader']}"
+        credit = (f"🎬 Original: {meta['uploader']}" if lang == "en"
+                  else f"🎬 اصل ویڈیو / Original: {meta['uploader']}")
     footer = (settings.get("caption_footer") or "").strip()
     yt_tail = [x for x in [credit + (f"\n{meta['webpage_url']}" if credit else ""), footer] if x]
     ig_tail = [x for x in [credit, footer] if x]
@@ -312,7 +344,7 @@ def make_captions(client, meta, segments, settings, note):
         ig = (ig + "\n\n" + "\n".join(ig_tail)).strip()
 
     return {
-        "yt_title": str(data.get("yt_title", "")).strip()[:100] or meta["title"][:100],
+        "yt_title": title[:100],
         "yt_description": yt_desc,
         "yt_tags": ", ".join(str(t).strip().lstrip("#") for t in tags if str(t).strip()),
         "ig_caption": ig[:2200],
@@ -436,7 +468,7 @@ def write_srt(segments, path):
     return n > 0
 
 
-def render(src, info, dub, has_subs, logo, settings, work, music=None):
+def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vertical=False):
     w, h = info["width"] or 1280, info["height"] or 720
     inputs = ["-i", str(src)]
     idx = 1
@@ -456,6 +488,15 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None):
 
     fc = []
     v = "[0:v]"
+    if make_vertical:
+        # 1080x1920: blurred, zoomed copy fills the background, the full video sits in the middle
+        fc.append("[0:v]split=2[vbg][vfg]")
+        fc.append("[vbg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+                  "boxblur=20:2,eq=brightness=-0.08[vbg2]")
+        fc.append("[vfg]scale=1080:-2[vfg2]")
+        fc.append("[vbg2][vfg2]overlay=(W-w)/2:(H-h)/2,setsar=1[vv]")
+        v = "[vv]"
+        w, h = 1080, 1920
     if has_subs:
         size = int(settings.get("subtitle_size") or 14)
         align = 6 if settings.get("subtitle_position") == "top" else 2  # SSA numbering: 6 = top centre
@@ -541,11 +582,16 @@ def process(job, settings):
             logo = work / ("logo" + Path(settings["logo_url"]).suffix)
             logo.write_bytes(r.content)
 
-        log("Rendering video")
-        final, thumb = render(src, info, dub, has_subs, logo, settings, work, music)
+        short_len = 0 < info["duration"] <= 180
+        tall = info["height"] >= info["width"] > 0
+        make_vertical = short_len and not tall and (settings.get("shorts_mode") or "vertical") == "vertical"
+        is_short = short_len and (tall or make_vertical)
+
+        log("Rendering video" + (" (converting to vertical for Shorts)" if make_vertical else ""))
+        final, thumb = render(src, info, dub, has_subs, logo, settings, work, music, make_vertical)
 
         log("Writing captions")
-        caps = make_captions(client, meta, segments, settings, job.get("note"))
+        caps = make_captions(client, meta, segments, settings, job.get("note"), is_short)
 
         log(f"Uploading {final.stat().st_size / 1e6:.1f} MB")
         vchunks = upload_file(job["id"], "video", final)
@@ -554,7 +600,7 @@ def process(job, settings):
         api("finish", job["id"], json_body={
             "video_chunks": vchunks, "thumb_chunks": tchunks,
             "source_title": meta["title"], "source_uploader": meta["uploader"],
-            "duration": int(info["duration"]), "transcript": transcript, **caps,
+            "duration": int(info["duration"]), "transcript": transcript, "is_short": is_short, **caps,
         })
         log(f"Job {job['id']}: ready for review")
     finally:
