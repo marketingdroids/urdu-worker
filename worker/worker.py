@@ -48,8 +48,8 @@ if _env.exists():
 API_URL = os.environ.get("API_URL", "").rstrip("/")
 TOKEN = os.environ.get("WORKER_TOKEN", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-flash-latest"
-FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip() or "gemini-flash-lite-latest"
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.8-flash"
+FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip() or "gemini-3.5-flash-lite"
 MAX_JOBS = int(os.environ.get("MAX_JOBS", "10"))
 CHUNK_BYTES = 8 * 1024 * 1024
 AUDIO_PIECE_SECONDS = 600          # long videos are transcribed in 10-minute pieces
