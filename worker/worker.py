@@ -25,6 +25,7 @@ import argparse
 import asyncio
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -50,7 +51,9 @@ TOKEN = os.environ.get("WORKER_TOKEN", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.8-flash"
 FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip() or "gemini-3.5-flash-lite"
-MAX_JOBS = int(os.environ.get("MAX_JOBS", "10"))
+MAX_JOBS = int(os.environ.get("MAX_JOBS", "60"))
+MAX_RUN_MINUTES = int(os.environ.get("MAX_RUN_MINUTES", "300"))   # GitHub stops jobs at 330 min
+CLIP_MIN, CLIP_TARGET, CLIP_MAX = 30, 50, 62                         # clip length in seconds
 CHUNK_BYTES = 8 * 1024 * 1024
 AUDIO_PIECE_SECONDS = 600          # long videos are transcribed in 10-minute pieces
 SR = 24000                         # sample rate of the dub track
@@ -129,7 +132,7 @@ def download(url, work):
     opts = {
         "outtmpl": str(work / "source.%(ext)s"),
         "format": "bv*+ba/b",
-        "format_sort": ["res:1080", "ext:mp4:m4a"],
+        "format_sort": ["res:1440", "fps", "ext:mp4:m4a"],
         "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
@@ -225,9 +228,8 @@ Rules:
 - Skip music, noise and silence. If there is no speech at all, return {{"segments": []}}.
 {extra}"""
 
-CAPTIONS_PROMPT = """You write social media copy for a page that posts Urdu-dubbed versions of videos
-for viewers in Pakistan and the Urdu-speaking world. Your job is to make each post rank well in search
-and get clicks.
+CAPTIONS_PROMPT = """You write social media copy for a page that {about}.
+Your job is to make each post rank well in search and get clicks.
 
 Original title: {title}
 Original creator: {uploader}
@@ -240,7 +242,7 @@ LANGUAGE: {lang}
 Rules:
 - Do not copy the original title word for word. Write a fresh, curiosity-driven title.
 - Put the strongest search keywords (the topic, people, places, brands) early in the title and the first line of the description.
-- Mention naturally that this is in Urdu (e.g. "in Urdu", "Urdu dubbed"), because people search for that.
+- {urdu_rule}
 - {short_rules}
 Return ONLY JSON:
 {{
@@ -302,9 +304,11 @@ def transcribe(client, audio_path, duration, work, note):
     return segments
 
 
-def make_captions(client, meta, segments, settings, note, is_short=False):
+def make_captions(client, meta, segments, settings, note, is_short=False, context="", dubbed=True, music_credit=""):
     transcript = " ".join(s["en"] for s in segments)[:6000] or "(no speech, use the title)"
     extra = f"\nThe page owner asked for this change: {note}\n" if note else ""
+    if context:
+        extra += f"\n{context}\n"
     lang = settings.get("caption_language") or "en"
     data = gemini_json(client, CAPTIONS_PROMPT.format(
         title=meta["title"], uploader=meta["uploader"] or "unknown", transcript=transcript, extra=extra,
@@ -313,7 +317,11 @@ def make_captions(client, meta, segments, settings, note, is_short=False):
         short_rules=("This is a YouTube Short: keep the title short and punchy (under 60 characters) and include "
                      "#Shorts in the description hashtags." if is_short else
                      "This is a regular YouTube video: the title can be descriptive."),
-        title_max=60 if is_short else 90), "captions")
+        title_max=60 if is_short else 90,
+        about=("posts Urdu-dubbed versions of videos for viewers in Pakistan and the Urdu-speaking world" if dubbed
+               else "posts entertaining videos for viewers in Pakistan and worldwide"),
+        urdu_rule=('Mention naturally that this is in Urdu (e.g. "in Urdu", "Urdu dubbed"), because people search for that.'
+                   if dubbed else "Do NOT say the video is dubbed or in Urdu; describe it as it is.")), "captions")
     if not isinstance(data, dict):
         data = {}
     tags = data.get("yt_tags") or []
@@ -336,8 +344,10 @@ def make_captions(client, meta, segments, settings, note, is_short=False):
         credit = (f"🎬 Original: {meta['uploader']}" if lang == "en"
                   else f"🎬 اصل ویڈیو / Original: {meta['uploader']}")
     footer = (settings.get("caption_footer") or "").strip()
-    yt_tail = [x for x in [credit + (f"\n{meta['webpage_url']}" if credit else ""), footer] if x]
-    ig_tail = [x for x in [credit, footer] if x]
+    music_line = f"🎵 Music: {music_credit}" if music_credit else ""
+    yt_tail = [x for x in [credit + (f"\n{meta['webpage_url']}" if credit and meta.get("webpage_url") else ""),
+                           music_line, footer] if x]
+    ig_tail = [x for x in [credit, music_line, footer] if x]
     if yt_tail:
         yt_desc = (yt_desc + "\n\n" + "\n".join(yt_tail)).strip()
     if ig_tail:
@@ -441,6 +451,12 @@ def ensure_demucs():
 
 def remove_voice(src, work):
     """Return a WAV of the original music and sound effects with the voice removed, or None."""
+    stems = separate_stems(src, work)
+    return stems[1] if stems else None
+
+
+def separate_stems(src, work):
+    """Split the soundtrack into (voices.wav, music_and_effects.wav), or None if it fails."""
     if not ensure_demucs():
         return None
     orig = work / "orig.wav"
@@ -448,11 +464,11 @@ def remove_voice(src, work):
     log("Removing the original voice (keeps music and effects)")
     r = subprocess.run([sys.executable, "-m", "demucs", "-n", "htdemucs", "--two-stems", "vocals",
                         "-o", str(work / "sep"), "-j", "2", str(orig)], capture_output=True, text=True)
-    out = work / "sep" / "htdemucs" / "orig" / "no_vocals.wav"
-    if r.returncode != 0 or not out.exists():
-        log("Voice remover failed, using Urdu voice only:", (r.stderr or "")[-500:])
+    base = work / "sep" / "htdemucs" / "orig"
+    if r.returncode != 0 or not (base / "no_vocals.wav").exists() or not (base / "vocals.wav").exists():
+        log("Voice/music separation failed:", (r.stderr or "")[-500:])
         return None
-    return out
+    return base / "vocals.wav", base / "no_vocals.wav"
 
 
 # ---------------------------------------------------------------- final video
@@ -468,11 +484,24 @@ def write_srt(segments, path):
     return n > 0
 
 
-def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vertical=False):
+# Encoder settings: (x264 preset, CRF). Lower CRF = better quality; 17 is visually lossless for most videos.
+QUALITY = {"high": ("slow", 17), "balanced": ("medium", 19), "fast": ("veryfast", 21)}
+
+
+def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vertical=False,
+           voices=None, new_music=None):
     w, h = info["width"] or 1280, info["height"] or 720
     inputs = ["-i", str(src)]
     idx = 1
-    dub_idx = logo_idx = music_idx = None
+    dub_idx = logo_idx = music_idx = voices_idx = newmusic_idx = None
+    if new_music:
+        if voices:
+            inputs += ["-i", str(voices)]
+            voices_idx = idx
+            idx += 1
+        inputs += ["-stream_loop", "-1", "-i", str(new_music)]
+        newmusic_idx = idx
+        idx += 1
     if dub:
         inputs += ["-i", str(dub)]
         dub_idx = idx
@@ -493,10 +522,26 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vert
         fc.append("[0:v]split=2[vbg][vfg]")
         fc.append("[vbg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
                   "boxblur=20:2,eq=brightness=-0.08[vbg2]")
-        fc.append("[vfg]scale=1080:-2[vfg2]")
+        sharpen = ",unsharp=5:5:0.5:5:5:0.0" if w < 1000 else ""     # gently sharpen upscaled low-res video
+        fc.append(f"[vfg]scale=1080:-2:flags=lanczos{sharpen}[vfg2]")
         fc.append("[vbg2][vfg2]overlay=(W-w)/2:(H-h)/2,setsar=1[vv]")
         v = "[vv]"
         w, h = 1080, 1920
+    else:
+        # Quality boost: bring low-res video up to 1080p (vertical: 1080 wide), optional 1440p for regular videos
+        tw = th = None
+        if h >= w:
+            if w < 1080:
+                tw, th = 1080, int(round(h * 1080 / w / 2)) * 2
+        else:
+            target = 1440 if str(settings.get("upscale_1440")) in ("1", "True", "true") and h < 1440 else 1080
+            if h < target:
+                tw, th = int(round(w * target / h / 2)) * 2, target
+        if tw:
+            sharpen = ",unsharp=5:5:0.5:5:5:0.0" if th / max(h, 1) > 1.25 or tw / max(w, 1) > 1.25 else ""
+            fc.append(f"{v}scale={tw}:{th}:flags=lanczos{sharpen}[vu]")
+            v = "[vu]"
+            w, h = tw, th
     if has_subs:
         size = int(settings.get("subtitle_size") or 14)
         align = 6 if settings.get("subtitle_position") == "top" else 2  # SSA numbering: 6 = top centre
@@ -511,7 +556,7 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vert
         pos = settings.get("logo_position") or "top-right"
         x = f"{m}" if "left" in pos else f"W-w-{m}"
         y = f"{m}" if "top" in pos else f"H-h-{m}"
-        fc.append(f"[{logo_idx}:v]scale={lw}:-1,format=rgba,colorchannelmixer=aa={op:.2f}[lg]")
+        fc.append(f"[{logo_idx}:v]scale={lw}:-1:flags=lanczos,format=rgba,colorchannelmixer=aa={op:.2f}[lg]")
         fc.append(f"{v}[lg]overlay={x}:{y}:shortest=1[vl]")
         v = "[vl]"
     if v == "[0:v]":
@@ -520,7 +565,18 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vert
         fc[-1] = fc[-1].rsplit("[", 1)[0] + "[vout]"
 
     bg = float(settings.get("bg_volume") or 0)
-    if music_idx is not None:
+    dur = info["duration"]
+    if newmusic_idx is not None:
+        nv = min(1.0, max(0.05, float(settings.get("new_music_volume") or 0.3)))
+        fade = f",afade=t=in:d=1,afade=t=out:st={max(0.0, dur - 2.5):.2f}:d=2.5" if dur > 6 else ""
+        fc.append(f"[{newmusic_idx}:a]atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,volume={nv if voices_idx is not None else 0.9:.3f}{fade}[nm]")
+        if voices_idx is not None:
+            fc.append(f"[{voices_idx}:a]volume=1.0[vo]")
+            fc.append("[vo][nm]amix=inputs=2:duration=first:normalize=0[aout]")
+        else:
+            fc.append("[nm]anull[aout]")
+        amap = "[aout]"
+    elif music_idx is not None:
         mv = min(1.0, max(0.05, float(settings.get("music_volume") or 0.5)))
         fc.append(f"[{music_idx}:a]volume={mv:.3f}[bg]")
         fc.append(f"[bg][{dub_idx}:a]amix=inputs=2:duration=first:normalize=0[aout]")
@@ -540,9 +596,13 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vert
     out = work / "final.mp4"
     cmd = ["ffmpeg", "-y", "-v", "error"] + inputs + ["-filter_complex", ";".join(fc), "-map", "[vout]"]
     if amap:
-        cmd += ["-map", amap, "-c:a", "aac", "-b:a", "128k", "-ar", "44100"]
-    cmd += ["-t", f"{info['duration']:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-            "-pix_fmt", "yuv420p", "-r", "30", "-movflags", "+faststart", "final.mp4"]
+        cmd += ["-map", amap, "-c:a", "aac", "-b:a", "256k", "-ar", "48000"]
+    preset, crf = QUALITY.get(settings.get("video_quality") or "high", QUALITY["high"])
+    # Ceiling so grainy footage doesn't make huge files (above YouTube's recommended upload bitrates)
+    maxrate = 24 if min(w, h) > 1080 else 16
+    cmd += ["-t", f"{info['duration']:.3f}", "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+            "-maxrate", f"{maxrate}M", "-bufsize", f"{maxrate * 2}M",
+            "-profile:v", "high", "-pix_fmt", "yuv420p", "-fpsmax", "60", "-movflags", "+faststart", "final.mp4"]
     run(cmd, cwd=work)
 
     thumb = work / "thumb.jpg"
@@ -552,28 +612,234 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vert
 
 
 # ---------------------------------------------------------------- one job
-def process(job, settings):
-    work = Path(tempfile.mkdtemp(prefix=f"job{job['id']}_"))
+# ---------------------------------------------------------------- sources (downloaded once per run)
+RUN_DIR = None
+SOURCE_CACHE = {}
+
+
+def get_source(job):
+    """Download the job's video once per run; clips of the same episode reuse it."""
+    url = job["url"]
+    if url in SOURCE_CACHE and SOURCE_CACHE[url][0].exists():
+        return SOURCE_CACHE[url]
+    d = Path(tempfile.mkdtemp(prefix="src_", dir=RUN_DIR))
+    uploads_prefix = API_URL + "/storage/uploads/"
+    if url.startswith(uploads_prefix):
+        # A file uploaded through the dashboard
+        dest = d / ("source" + (Path(url).suffix or ".mp4"))
+        with requests.get(url, stream=True, timeout=120, headers={"User-Agent": "urdu-studio-worker"}) as r:
+            if r.status_code == 404:
+                raise RuntimeError("The uploaded file is no longer on the server (it is removed 14 days after "
+                                   "upload or once everything is published). Upload it again.")
+            r.raise_for_status()
+            with open(dest, "wb") as f:
+                for chunk in r.iter_content(1024 * 1024):
+                    f.write(chunk)
+        meta = {"title": job.get("source_title") or "Video", "uploader": job.get("source_uploader") or "",
+                "description": "", "webpage_url": ""}
+    else:
+        dest, meta = download(url, d)
+        if job.get("source_title") and job.get("kind") == "clip":
+            meta["title"] = job["source_title"]
+    SOURCE_CACHE[url] = (dest, meta)
+    return dest, meta
+
+
+def segments_in(segments, start, end):
+    """Segments overlapping [start, end], with times shifted so the clip starts at 0."""
+    out = []
+    for sg in segments:
+        if sg["end"] <= start or sg["start"] >= end:
+            continue
+        out.append({"start": max(0.0, sg["start"] - start), "end": min(end, sg["end"]) - start,
+                    "en": sg["en"], "ur": sg["ur"]})
+    return out
+
+
+def extract_audio(src, work):
+    audio = work / "audio.mp3"
+    run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", str(audio)])
+    return audio
+
+
+# ---------------------------------------------------------------- episode -> clips
+PICK_PROMPT = """You are a short-form video editor. Below is the numbered transcript of a full episode
+({duration:.0f} seconds long). Pick the best moments to post as separate YouTube Shorts / Instagram Reels.
+
+Each clip must:
+- be a complete, self-contained moment that makes sense on its own (setup + payoff, a joke, a reveal, a fight, an emotional beat)
+- open with a strong hook in its first line
+- be between {cmin} and {cmax} seconds long (use the timestamps)
+- start at the beginning of a line and end at the end of a line
+- not overlap any other clip
+
+Pick as many genuinely good clips as the episode has, usually 4 to 10 (at most 15). Quality over quantity.
+Return ONLY JSON, clips in time order:
+{{"clips": [{{"first_line": 12, "last_line": 19, "title": "short description of the moment"}}]}}
+
+Transcript (line number, start-end in seconds, text):
+{lines}"""
+
+
+def snap_clip(segments, i, j, duration):
+    """Turn a line range into clip times within the allowed length."""
+    i, j = max(0, i), min(len(segments) - 1, j)
+    while j > i and segments[j]["end"] - segments[i]["start"] > CLIP_MAX + 3:
+        j -= 1
+    while j + 1 < len(segments) and segments[j]["end"] - segments[i]["start"] < CLIP_MIN:
+        if segments[j + 1]["end"] - segments[i]["start"] > CLIP_MAX + 3:
+            break
+        j += 1
+    start = max(0.0, segments[i]["start"] - 0.3)
+    end = min(duration, segments[j]["end"] + 0.5)
+    return start, end
+
+
+def pick_clips_ai(client, segments, duration, note=""):
+    lines = "\n".join(f"{n} [{sg['start']:.1f}-{sg['end']:.1f}] {sg['en']}" for n, sg in enumerate(segments))
+    prompt = PICK_PROMPT.format(duration=duration, cmin=CLIP_MIN, cmax=CLIP_MAX, lines=lines[:180000])
+    if note:
+        prompt += f"\n\nThe page owner asked: {note}"
+    data = gemini_json(client, prompt, "clip picking")
+    picked = []
+    for c in (data.get("clips", []) if isinstance(data, dict) else []):
+        try:
+            i, j = int(c["first_line"]), int(c["last_line"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if not (0 <= i < len(segments)) or j < i:
+            continue
+        start, end = snap_clip(segments, i, j, duration)
+        if end - start < 15:
+            continue
+        if any(start < p["end"] and end > p["start"] for p in picked):
+            continue
+        picked.append({"start": start, "end": end, "title": str(c.get("title", "")).strip()})
+    picked.sort(key=lambda c: c["start"])
+    return picked[:15]
+
+
+def split_parts(segments, duration):
+    """Cut the whole episode into consecutive ~50s parts, cutting between sentences."""
+    if not segments:
+        n = max(1, round(duration / CLIP_TARGET))
+        step = duration / n
+        return [{"start": k * step, "end": min(duration, (k + 1) * step), "title": f"Part {k + 1}"} for k in range(n)]
+    cuts = [0.0]
+    for a, b in zip(segments, segments[1:]):
+        boundary = (a["end"] + b["start"]) / 2
+        if boundary - cuts[-1] >= CLIP_TARGET - 5:
+            cuts.append(boundary)
+        elif boundary - cuts[-1] > CLIP_MAX:
+            cuts.append(boundary)
+    if duration - cuts[-1] < 20 and len(cuts) > 1:
+        cuts.pop()          # merge a tiny last piece into the previous part
+    cuts.append(duration)
+    # very long stretches without speech: cut them by time as well
+    fixed = [cuts[0]]
+    for c in cuts[1:]:
+        while c - fixed[-1] > CLIP_MAX * 1.6:
+            fixed.append(fixed[-1] + CLIP_TARGET)
+        fixed.append(c)
+    return [{"start": a, "end": b, "title": f"Part {k + 1}"} for k, (a, b) in enumerate(zip(fixed, fixed[1:]))]
+
+
+def process_episode(job, settings):
+    work = Path(tempfile.mkdtemp(prefix=f"ep{job['id']}_", dir=RUN_DIR))
     try:
-        log(f"Job {job['id']}: downloading {job['url']}")
-        src, meta = download(job["url"], work)
+        log(f"Episode {job['id']}: getting the video")
+        src, meta = get_source(job)
         info = probe(src)
-        log(f"Downloaded: {meta['title'][:60]!r} {info['width']}x{info['height']} {info['duration']:.0f}s")
-
+        log(f"Episode: {meta['title'][:60]!r} {info['duration'] / 60:.1f} min")
         client = gemini_client()
-        segments = []
-        if info["has_audio"]:
-            audio = work / "audio.mp3"
-            run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", str(audio)])
-            segments = transcribe(client, audio, info["duration"], work, job.get("note"))
-        log(f"{len(segments)} spoken lines found")
+        segments = transcribe(client, extract_audio(src, work), info["duration"], work, None) if info["has_audio"] else []
+        log(f"{len(segments)} spoken lines in the episode")
 
-        dub = build_dub(segments, settings.get("voice") or "ur-PK-AsadNeural", info["duration"], work) \
-            if any(s["ur"] for s in segments) else None
-        has_subs = write_srt(segments, work / "subs.srt") if job.get("subtitles", True) else False
-        music = None
-        if dub and info["has_audio"] and (settings.get("bg_mode") or "music") == "music":
-            music = remove_voice(src, work)
+        mode = job.get("clip_mode") or "ai"
+        clips = pick_clips_ai(client, segments, info["duration"], job.get("note")) if (mode == "ai" and segments) else []
+        if mode == "ai" and not clips:
+            log("AI found no clips, falling back to parts in order")
+            mode = "parts"
+        if mode == "parts":
+            clips = split_parts(segments, info["duration"])
+        log(f"Making {len(clips)} clips ({'best moments' if mode == 'ai' else 'parts in order'})")
+
+        payload = [{"start": round(c["start"], 2), "end": round(c["end"], 2), "title": c["title"],
+                    "segments": segments_in(segments, c["start"], c["end"])} for c in clips]
+        transcript = "\n".join(f"[{fmt_ts(sg['start'], False)}] {sg['en']}" for sg in segments)
+        api("clips", job["id"], json_body={
+            "clips": payload, "source_title": meta["title"], "source_uploader": meta["uploader"],
+            "duration": int(info["duration"]), "transcript": transcript[:200000],
+        })
+        log(f"Episode {job['id']}: {len(clips)} clips queued")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- one video or clip
+def process(job, settings):
+    kind = job.get("kind") or "video"
+    if kind == "episode":
+        return process_episode(job, settings)
+
+    work = Path(tempfile.mkdtemp(prefix=f"job{job['id']}_", dir=RUN_DIR))
+    try:
+        log(f"Job {job['id']} ({kind}): getting {job['url']}")
+        src, meta = get_source(job)
+        client = gemini_client()
+        context = ""
+
+        if kind == "clip":
+            start, end = float(job["clip_start"]), float(job["clip_end"])
+            clip = work / "clip.mkv"     # near-lossless temporary cut, so the clip is only really compressed once
+            run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-i", str(src), "-t", f"{end - start:.3f}",
+                 "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "8",
+                 "-c:a", "pcm_s16le", str(clip)])
+            src = clip
+            hint = job.get("clip_hint") or ""
+            context = (f"This is clip {job.get('clip_index')} cut from the full episode \"{meta['title']}\". "
+                       f"Give it its own title about this moment, not the whole episode. "
+                       + (f"The moment: {hint}." if hint and not hint.startswith("Part ") else
+                          f"It is {hint} of the episode; you may include \"{hint}\" in the title." if hint else ""))
+
+        info = probe(src)
+        log(f"Video: {meta['title'][:60]!r} {info['width']}x{info['height']} {info['duration']:.0f}s")
+
+        if kind == "clip" and job.get("segments") is not None and not job.get("note"):
+            segments = job["segments"]       # already transcribed with the episode
+        elif info["has_audio"]:
+            segments = transcribe(client, extract_audio(src, work), info["duration"], work, job.get("note"))
+        else:
+            segments = []
+        log(f"{len(segments)} spoken lines")
+
+        pmode = job.get("process_mode") or "dub"
+        dub = music = voices = new_music = None
+        music_credit = ""
+        has_subs = False
+        if pmode == "dub":
+            dub = build_dub(segments, settings.get("voice") or "ur-PK-AsadNeural", info["duration"], work) \
+                if any(sg["ur"] for sg in segments) else None
+            has_subs = write_srt(segments, work / "subs.srt") if job.get("subtitles", True) else False
+            if dub and info["has_audio"] and (settings.get("bg_mode") or "music") == "music":
+                music = remove_voice(src, work)
+        elif pmode == "music":
+            tracks = settings.get("music") or []
+            if not tracks:
+                raise RuntimeError("Your music library is empty. Add tracks in Settings → Background music library.")
+            track = random.choice(tracks)
+            log(f"New background music: {track['name']}")
+            r = requests.get(track["url"], timeout=120)
+            r.raise_for_status()
+            new_music = work / ("newmusic" + (Path(track["url"]).suffix or ".mp3"))
+            new_music.write_bytes(r.content)
+            music_credit = track.get("credit") or ""
+            if info["has_audio"]:
+                stems = separate_stems(src, work)
+                if not stems:
+                    raise RuntimeError("Couldn't separate the voices from the old music, so the music wasn't changed. "
+                                       "Click Retry, or use 'Publish as it is'.")
+                voices = stems[0]
 
         logo = None
         if settings.get("logo_url"):
@@ -584,19 +850,23 @@ def process(job, settings):
 
         short_len = 0 < info["duration"] <= 180
         tall = info["height"] >= info["width"] > 0
-        make_vertical = short_len and not tall and (settings.get("shorts_mode") or "vertical") == "vertical"
+        # Clips from an episode are always made vertical: they exist to be Shorts / Reels
+        want_vertical = kind == "clip" or (settings.get("shorts_mode") or "vertical") == "vertical"
+        make_vertical = short_len and not tall and want_vertical
         is_short = short_len and (tall or make_vertical)
 
         log("Rendering video" + (" (converting to vertical for Shorts)" if make_vertical else ""))
-        final, thumb = render(src, info, dub, has_subs, logo, settings, work, music, make_vertical)
+        final, thumb = render(src, info, dub, has_subs, logo, settings, work, music, make_vertical,
+                              voices=voices, new_music=new_music)
 
         log("Writing captions")
-        caps = make_captions(client, meta, segments, settings, job.get("note"), is_short)
+        caps = make_captions(client, meta, segments, settings, job.get("note"), is_short, context,
+                             dubbed=(pmode == "dub"), music_credit=music_credit)
 
         log(f"Uploading {final.stat().st_size / 1e6:.1f} MB")
         vchunks = upload_file(job["id"], "video", final)
         tchunks = upload_file(job["id"], "thumb", thumb)
-        transcript = "\n".join(f"[{fmt_ts(s['start'], False)}] {s['en']}\n        {s['ur']}" for s in segments)
+        transcript = "\n".join(f"[{fmt_ts(sg['start'], False)}] {sg['en']}\n        {sg['ur']}" for sg in segments)
         api("finish", job["id"], json_body={
             "video_chunks": vchunks, "thumb_chunks": tchunks,
             "source_title": meta["title"], "source_uploader": meta["uploader"],
@@ -625,8 +895,21 @@ def main():
     if missing:
         sys.exit("Missing settings: " + ", ".join(missing))
 
+    global RUN_DIR
+    RUN_DIR = tempfile.mkdtemp(prefix="urdu_run_")
+    started = time.time()
+    try:
+        _loop(args, started)
+    finally:
+        shutil.rmtree(RUN_DIR, ignore_errors=True)
+
+
+def _loop(args, started):
     done = 0
     while True:
+        if args.once and (time.time() - started) / 60 > MAX_RUN_MINUTES:
+            log("Time limit for this run reached; the dashboard will start the worker again for the rest")
+            return
         res = api("next")
         job = res.get("job")
         if not job:
