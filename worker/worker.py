@@ -304,7 +304,8 @@ def transcribe(client, audio_path, duration, work, note):
     return segments
 
 
-def make_captions(client, meta, segments, settings, note, is_short=False, context="", dubbed=True, music_credit=""):
+def make_captions(client, meta, segments, settings, note, is_short=False, context="", dubbed=True, music_credit="",
+                  music_on_ig=True):
     transcript = " ".join(s["en"] for s in segments)[:6000] or "(no speech, use the title)"
     extra = f"\nThe page owner asked for this change: {note}\n" if note else ""
     if context:
@@ -347,7 +348,7 @@ def make_captions(client, meta, segments, settings, note, is_short=False, contex
     music_line = f"🎵 Music: {music_credit}" if music_credit else ""
     yt_tail = [x for x in [credit + (f"\n{meta['webpage_url']}" if credit and meta.get("webpage_url") else ""),
                            music_line, footer] if x]
-    ig_tail = [x for x in [credit, music_line, footer] if x]
+    ig_tail = [x for x in [credit, music_line if music_on_ig else "", footer] if x]
     if yt_tail:
         yt_desc = (yt_desc + "\n\n" + "\n".join(yt_tail)).strip()
     if ig_tail:
@@ -823,18 +824,30 @@ def process(job, settings):
             has_subs = write_srt(segments, work / "subs.srt") if job.get("subtitles", True) else False
             if dub and info["has_audio"] and (settings.get("bg_mode") or "music") == "music":
                 music = remove_voice(src, work)
-        elif pmode == "music":
+        elif pmode in ("music", "song"):
             tracks = settings.get("music") or []
-            if not tracks:
-                raise RuntimeError("Your music library is empty. Add tracks in Settings → Background music library.")
-            track = random.choice(tracks)
+            if pmode == "music" and not tracks:
+                raise RuntimeError("Your music library is empty. Add tracks in Music → Your library.")
+            if pmode == "song" and info["has_audio"]:
+                stems = separate_stems(src, work)
+                if not stems:
+                    raise RuntimeError("Couldn't separate the dialogue from the music. Click Retry, or use 'Publish as it is'.")
+                voices = stems[0]
+            if not tracks:      # song mode without a library: YouTube gets the dialogue only
+                track = None
+            else:
+                track = random.choice(tracks)
+        if pmode in ("music", "song") and track:
             log(f"New background music: {track['name']}")
             r = requests.get(track["url"], timeout=120)
             r.raise_for_status()
             new_music = work / ("newmusic" + (Path(track["url"]).suffix or ".mp3"))
             new_music.write_bytes(r.content)
             music_credit = track.get("credit") or ""
-            if info["has_audio"]:
+        if pmode == "song" and not new_music and voices:
+            dub = voices                                   # no library track: YouTube gets the dialogue only
+            settings = {**settings, "bg_mode": "none"}
+            if info["has_audio"] and voices is None:
                 stems = separate_stems(src, work)
                 if not stems:
                     raise RuntimeError("Couldn't separate the voices from the old music, so the music wasn't changed. "
@@ -861,16 +874,29 @@ def process(job, settings):
 
         log("Writing captions")
         caps = make_captions(client, meta, segments, settings, job.get("note"), is_short, context,
-                             dubbed=(pmode == "dub"), music_credit=music_credit)
+                             dubbed=(pmode == "dub"), music_credit=music_credit, music_on_ig=(pmode != "song"))
+
+        # Song on Instagram: Instagram gets the same picture with dialogue only (the song is attached by Instagram)
+        igfile = None
+        if pmode == "song":
+            igfile = work / "instagram.mp4"
+            cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(final)]
+            if voices:
+                cmd += ["-i", str(voices), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-shortest"]
+            else:
+                cmd += ["-map", "0:v:0", "-an"]
+            cmd += ["-c:v", "copy", "-movflags", "+faststart", str(igfile)]
+            run(cmd)
 
         log(f"Uploading {final.stat().st_size / 1e6:.1f} MB")
         vchunks = upload_file(job["id"], "video", final)
+        igchunks = upload_file(job["id"], "igvideo", igfile) if igfile else 0
         tchunks = upload_file(job["id"], "thumb", thumb)
         transcript = "\n".join(f"[{fmt_ts(sg['start'], False)}] {sg['en']}\n        {sg['ur']}" for sg in segments)
         api("finish", job["id"], json_body={
             "video_chunks": vchunks, "thumb_chunks": tchunks,
             "source_title": meta["title"], "source_uploader": meta["uploader"],
-            "duration": int(info["duration"]), "transcript": transcript, "is_short": is_short, **caps,
+            "duration": int(info["duration"]), "transcript": transcript, "is_short": is_short, "igvideo_chunks": igchunks, **caps,
         })
         log(f"Job {job['id']}: ready for review")
     finally:
@@ -880,8 +906,8 @@ def process(job, settings):
 def friendly_error(e):
     msg = str(e)
     if "Sign in to confirm" in msg or "bot" in msg.lower():
-        return ("The site blocked the download from this server. Add your browser cookies as the YTDLP_COOKIES secret, "
-                "or run the worker on your own PC. Details: " + msg[-300:])
+        return ("YouTube asked for a sign-in, so the link couldn't be downloaded. Use 'upload a video file' on the "
+                "dashboard instead (works every time), or refresh the YTDLP_COOKIES secret. Details: " + msg[-300:])
     if "login" in msg.lower() and ("instagram" in msg.lower() or "facebook" in msg.lower()):
         return "Instagram/Facebook needs a login for this video. Add YTDLP_COOKIES. Details: " + msg[-300:]
     return msg[-1500:]
