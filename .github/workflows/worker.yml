@@ -1,9 +1,9 @@
 name: Urdu worker
 
 on:
-  workflow_dispatch:
+  workflow_dispatch:        # started by your dashboard when you add or reject videos
   schedule:
-    - cron: "17 */6 * * *"
+    - cron: "17 */6 * * *"  # safety net: also checks the queue every 6 hours
 
 concurrency:
   group: urdu-worker
@@ -21,6 +21,7 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: worker/requirements.txt
+
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
@@ -30,6 +31,17 @@ jobs:
 
       - name: Install Python packages
         run: pip install -r worker/requirements.txt
+
+      - name: Install voice remover
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install demucs
+
+      - name: Cache voice remover model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/torch/hub
+          key: demucs-htdemucs-v1
 
       - name: Process queue
         env:
