@@ -1,4 +1,4 @@
-yt-dlp>=2026.11.23
+yt-dlp[default]>=2026.11.23
 google-genai>=3.6
 edge-tts>=7.3
 numpy>=1.26
