@@ -49,6 +49,13 @@ if _env.exists():
 API_URL = os.environ.get("API_URL", "").rstrip("/")
 TOKEN = os.environ.get("WORKER_TOKEN", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+GROQ_TEXT_MODELS = [m.strip() for m in (os.environ.get("GROQ_TEXT_MODELS", "").strip()
+                    or "openai/gpt-oss-120b,qwen/qwen3.8-27b").split(",") if m.strip()]
+GROQ_WHISPER_MODEL = os.environ.get("GROQ_WHISPER_MODEL", "").strip() or "whisper-large-v3"
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "").strip() or "openrouter/free"
+LOCAL_WHISPER_MODEL = os.environ.get("LOCAL_WHISPER_MODEL", "").strip() or "small"
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.8-flash"
 FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip() or "gemini-3.5-flash-lite"
 MAX_JOBS = int(os.environ.get("MAX_JOBS", "60"))
@@ -182,35 +189,150 @@ def parse_time(v):
 
 # ---------------------------------------------------------------- Gemini
 def gemini_client():
+    if not GEMINI_KEY:
+        return None
     from google import genai
     return genai.Client(api_key=GEMINI_KEY)
 
 
+# ---------------------------------------------------------------- AI providers with automatic fallback
+# Gemini is always tried first. When a service says its limit is reached, it is skipped for the rest
+# of this run and the next one is used: Gemini -> Groq -> OpenRouter (text); Gemini -> Groq Whisper ->
+# local faster-whisper (transcription).
+class LimitReached(Exception):
+    pass
+
+
+EXHAUSTED = set()
+USED = {}          # which service did what, for the log
+
+
+def _is_limit(msg, status=0):
+    m = str(msg).lower()
+    return status == 429 or "429" in m or "resource_exhausted" in m or "quota" in m or "rate limit" in m \
+        or "rate_limit" in m or "limit reached" in m or "exceeded" in m
+
+
+def _parse_json(text):
+    text = (text or "").strip()
+    text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.M).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"(\{[\s\S]*\}|\[[\s\S]*\])", text)
+        if m:
+            return json.loads(m.group(1))
+        raise
+
+
+def _note(service, what):
+    USED.setdefault(what, service)
+    if USED[what] != service:
+        USED[what] = service
+
+
 def gemini_json(client, contents, schema_hint):
-    """Call Gemini and parse JSON, with retries for rate limits and a fallback model."""
+    """Gemini call returning JSON. Raises LimitReached when the free limit is used up."""
+    if client is None or "gemini" in EXHAUSTED:
+        raise LimitReached("Gemini not available")
     from google.genai import types
-    last = None
-    for attempt in range(6):
-        model = GEMINI_MODEL if attempt < 4 else FALLBACK_MODEL
+    last, limits = None, 0
+    for attempt in range(5):
+        model = GEMINI_MODEL if attempt < 3 else FALLBACK_MODEL
         try:
             resp = client.models.generate_content(
-                model=model,
-                contents=contents,
+                model=model, contents=contents,
                 config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4),
             )
-            text = (resp.text or "").strip()
-            text = re.sub(r"^```(?:json)?|```$", "", text).strip()
-            return json.loads(text)
+            return _parse_json(resp.text)
         except json.JSONDecodeError as e:
             last = e
             log(f"Gemini returned bad JSON, retrying ({schema_hint})")
         except Exception as e:
             last = e
             msg = str(e)
-            wait = 65 if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) else 15
-            log(f"Gemini error on {model}: {msg[:200]}; waiting {wait}s")
-            time.sleep(wait)
+            if _is_limit(msg):
+                limits += 1
+                if limits >= 2:
+                    EXHAUSTED.add("gemini")
+                    log("Gemini limit reached: switching to backup AI for the rest of this run")
+                    raise LimitReached(msg)
+                log(f"Gemini busy ({msg[:120]}); waiting 25s")
+                time.sleep(25)
+            else:
+                log(f"Gemini error on {model}: {msg[:200]}; retrying")
+                time.sleep(8)
     raise RuntimeError(f"Gemini failed: {last}")
+
+
+def _openai_chat(name, url, key, model, prompt, extra_headers=None, timeout=180):
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    headers.update(extra_headers or {})
+    body = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.4,
+            "response_format": {"type": "json_object"}}
+    r = requests.post(url, headers=headers, json=body, timeout=timeout)
+    if r.status_code == 400 and "response_format" in r.text:
+        body.pop("response_format")
+        r = requests.post(url, headers=headers, json=body, timeout=timeout)
+    if r.status_code != 200:
+        raise (LimitReached if _is_limit(r.text, r.status_code) else RuntimeError)(f"{name} {r.status_code}: {r.text[:300]}")
+    msg = r.json()["choices"][0]["message"]
+    return _parse_json(msg.get("content") or "")
+
+
+def ai_json(client, prompt, hint):
+    """Text-only AI task with JSON output: Gemini first, then Groq, then OpenRouter."""
+    errors = []
+    if "gemini" not in EXHAUSTED and client is not None:
+        try:
+            out = gemini_json(client, prompt, hint)
+            _note("Gemini", hint)
+            return out
+        except LimitReached as e:
+            errors.append(f"Gemini: limit reached")
+        except Exception as e:
+            errors.append(f"Gemini: {str(e)[:150]}")
+    if GROQ_KEY:
+        for model in GROQ_TEXT_MODELS:
+            key = "groq:" + model
+            if key in EXHAUSTED:
+                continue
+            for attempt in range(2):
+                try:
+                    out = _openai_chat("Groq", "https://api.groq.com/openai/v1/chat/completions", GROQ_KEY, model, prompt)
+                    _note(f"Groq ({model})", hint)
+                    return out
+                except LimitReached as e:
+                    if attempt == 0 and "per minute" in str(e).lower():
+                        time.sleep(20)
+                        continue
+                    EXHAUSTED.add(key)
+                    errors.append(f"Groq {model}: limit reached")
+                    log(f"Groq {model} limit reached, trying next")
+                    break
+                except Exception as e:
+                    errors.append(f"Groq {model}: {str(e)[:150]}")
+                    break
+    if OPENROUTER_KEY and "openrouter" not in EXHAUSTED:
+        for attempt in range(3):
+            try:
+                out = _openai_chat("OpenRouter", "https://openrouter.ai/api/v1/chat/completions", OPENROUTER_KEY,
+                                   OPENROUTER_MODEL, prompt, {"X-Title": "Urdu Studio"})
+                _note(f"OpenRouter ({OPENROUTER_MODEL})", hint)
+                return out
+            except LimitReached as e:
+                if attempt < 2 and "per minute" in str(e).lower():
+                    time.sleep(30)
+                    continue
+                EXHAUSTED.add("openrouter")
+                errors.append("OpenRouter: limit reached")
+                break
+            except Exception as e:
+                errors.append(f"OpenRouter: {str(e)[:150]}")
+                time.sleep(5)
+    raise RuntimeError("All AI services failed or are at their free limit for today ("
+                       + ("; ".join(errors) or "Gemini, Groq and OpenRouter all used up")
+                       + "). Add a Groq or OpenRouter key as a backup, or try again tomorrow.")
 
 
 TRANSCRIBE_PROMPT = """You are a professional subtitler and Urdu dubbing translator.
@@ -259,6 +381,99 @@ CAPTION_LANG = {
 }
 
 
+URDU_PROMPT = """Translate each English line into natural, spoken Pakistani Urdu (Urdu script) for a voice-over.
+Keep each line about as long as the original so it can be spoken in the same time. Keep names and brands recognisable.
+{extra}
+Return ONLY JSON: {{"ur": ["...", "..."]}} with exactly {n} items, in the same order.
+
+Lines:
+{lines}"""
+
+
+def translate_lines(client, lines, note):
+    """English lines -> Urdu lines (used when the transcript came from Whisper)."""
+    extra = f"The page owner asked: {note}" if note else ""
+    out = []
+    for i in range(0, len(lines), 40):
+        batch = lines[i:i + 40]
+        data = ai_json(client, URDU_PROMPT.format(extra=extra, n=len(batch),
+                                                  lines="\n".join(f"{k + 1}. {t}" for k, t in enumerate(batch))), "Urdu translation")
+        ur = data.get("ur", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        ur = [str(x).strip() for x in ur][:len(batch)]
+        out += ur + [""] * (len(batch) - len(ur))
+    return out
+
+
+def _gemini_piece(client, piece, clip_len, extra):
+    f = client.files.upload(file=str(piece), config={"mime_type": "audio/mpeg"})
+    for _ in range(60):
+        if "PROCESSING" not in str(getattr(f, "state", "") or ""):
+            break
+        time.sleep(2)
+        f = client.files.get(name=f.name)
+    try:
+        data = gemini_json(client, [f, TRANSCRIBE_PROMPT.format(clip_len=clip_len, extra=extra)], "transcript")
+    finally:
+        try:
+            client.files.delete(name=f.name)
+        except Exception:
+            pass
+    out = []
+    for s in data.get("segments", []) if isinstance(data, dict) else []:
+        try:
+            st, en = parse_time(s["start"]), parse_time(s["end"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        out.append({"start": st, "end": en, "en": str(s.get("en", "")).strip(), "ur": str(s.get("ur", "")).strip()})
+    return out
+
+
+def _groq_piece(piece):
+    """Groq Whisper: speech in any language -> English segments with timestamps (free tier)."""
+    if not GROQ_KEY or "groq-whisper" in EXHAUSTED:
+        raise LimitReached("Groq Whisper not available")
+    for attempt in range(3):
+        with open(piece, "rb") as fh:
+            r = requests.post("https://api.groq.com/openai/v1/audio/translations",
+                              headers={"Authorization": f"Bearer {GROQ_KEY}"},
+                              files={"file": (piece.name, fh, "audio/mpeg")},
+                              data={"model": GROQ_WHISPER_MODEL, "response_format": "verbose_json", "temperature": "0"},
+                              timeout=300)
+        if r.status_code == 200:
+            return [{"start": float(sg["start"]), "end": float(sg["end"]), "en": sg["text"].strip(), "ur": ""}
+                    for sg in r.json().get("segments", []) if sg.get("text", "").strip()]
+        if _is_limit(r.text, r.status_code):
+            if attempt == 0 and "hour" not in r.text.lower() and "day" not in r.text.lower():
+                time.sleep(30)
+                continue
+            EXHAUSTED.add("groq-whisper")
+            raise LimitReached(f"Groq Whisper: {r.text[:200]}")
+        raise RuntimeError(f"Groq Whisper {r.status_code}: {r.text[:200]}")
+    EXHAUSTED.add("groq-whisper")
+    raise LimitReached("Groq Whisper busy")
+
+
+_LOCAL_WHISPER = None
+
+
+def _local_piece(piece):
+    """faster-whisper on the worker itself: no limits, slower."""
+    global _LOCAL_WHISPER
+    if _LOCAL_WHISPER is None:
+        try:
+            from faster_whisper import WhisperModel
+        except ImportError:
+            log("Installing local speech recognition (first time only)")
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "faster-whisper"], check=True)
+            import importlib
+            importlib.invalidate_caches()
+            from faster_whisper import WhisperModel
+        log(f"Loading local Whisper model '{LOCAL_WHISPER_MODEL}'")
+        _LOCAL_WHISPER = WhisperModel(LOCAL_WHISPER_MODEL, device="cpu", compute_type="int8")
+    segs, _info = _LOCAL_WHISPER.transcribe(str(piece), task="translate", vad_filter=True, beam_size=3)
+    return [{"start": float(sg.start), "end": float(sg.end), "en": sg.text.strip(), "ur": ""} for sg in segs if sg.text.strip()]
+
+
 def transcribe(client, audio_path, duration, work, note):
     extra = f"- The page owner asked for this change last time, apply it: {note}" if note else ""
     segments = []
@@ -272,32 +487,35 @@ def transcribe(client, audio_path, duration, work, note):
         run(["ffmpeg", "-y", "-v", "error", "-ss", str(offset), "-t", str(clip_len), "-i", str(audio_path),
              "-ac", "1", "-ar", "16000", "-b:a", "48k", str(piece)])
         log(f"Transcribing piece {i + 1}/{pieces}")
-        f = client.files.upload(file=str(piece), config={"mime_type": "audio/mpeg"})
-        for _ in range(60):
-            state = str(getattr(f, "state", "") or "")
-            if "PROCESSING" not in state:
-                break
-            time.sleep(2)
-            f = client.files.get(name=f.name)
-        try:
-            data = gemini_json(client, [f, TRANSCRIBE_PROMPT.format(clip_len=clip_len, extra=extra)], "transcript")
-        finally:
+        got, source = None, ""
+        if client is not None and "gemini" not in EXHAUSTED:
             try:
-                client.files.delete(name=f.name)
-            except Exception:
+                got, source = _gemini_piece(client, piece, clip_len, extra), "Gemini"
+            except LimitReached:
                 pass
-        for s in data.get("segments", []) if isinstance(data, dict) else []:
+            except Exception as e:
+                log(f"Gemini transcription failed ({str(e)[:150]}), trying backup")
+        if got is None:
             try:
-                st, en = parse_time(s["start"]), parse_time(s["end"])
-            except (KeyError, ValueError, TypeError):
+                got, source = _groq_piece(piece), "Groq Whisper"
+            except LimitReached:
+                pass
+            except Exception as e:
+                log(f"Groq Whisper failed ({str(e)[:150]}), trying local")
+        if got is None:
+            got, source = _local_piece(piece), f"local Whisper ({LOCAL_WHISPER_MODEL})"
+        _note(source, "transcription")
+        log(f"Piece {i + 1}: {len(got)} lines via {source}")
+        if got and not any(s["ur"] for s in got):
+            urdu = translate_lines(client, [s["en"] for s in got], note)
+            for s, u in zip(got, urdu):
+                s["ur"] = u
+        for s in got:
+            if not s["ur"] and not s["en"]:
                 continue
-            ur, eng = str(s.get("ur", "")).strip(), str(s.get("en", "")).strip()
-            if not ur and not eng:
-                continue
-            st, en = min(st, clip_len), min(max(en, st + 0.5), clip_len)
-            segments.append({"start": st + offset, "end": en + offset, "en": eng, "ur": ur})
+            st, en = min(s["start"], clip_len), min(max(s["end"], s["start"] + 0.5), clip_len)
+            segments.append({"start": st + offset, "end": en + offset, "en": s["en"], "ur": s["ur"]})
     segments.sort(key=lambda s: s["start"])
-    # remove overlaps
     for a, b in zip(segments, segments[1:]):
         if a["end"] > b["start"]:
             a["end"] = max(a["start"] + 0.3, b["start"])
@@ -311,7 +529,7 @@ def make_captions(client, meta, segments, settings, note, is_short=False, contex
     if context:
         extra += f"\n{context}\n"
     lang = settings.get("caption_language") or "en"
-    data = gemini_json(client, CAPTIONS_PROMPT.format(
+    data = ai_json(client, CAPTIONS_PROMPT.format(
         title=meta["title"], uploader=meta["uploader"] or "unknown", transcript=transcript, extra=extra,
         lang=CAPTION_LANG.get(lang, CAPTION_LANG["en"]),
         fmt="YouTube Short / vertical Reel (under 3 minutes)" if is_short else "regular YouTube video",
@@ -701,7 +919,7 @@ def pick_clips_ai(client, segments, duration, note=""):
     prompt = PICK_PROMPT.format(duration=duration, cmin=CLIP_MIN, cmax=CLIP_MAX, lines=lines[:180000])
     if note:
         prompt += f"\n\nThe page owner asked: {note}"
-    data = gemini_json(client, prompt, "clip picking")
+    data = ai_json(client, prompt, "clip picking")
     picked = []
     for c in (data.get("clips", []) if isinstance(data, dict) else []):
         try:
@@ -898,7 +1116,7 @@ def process(job, settings):
             "source_title": meta["title"], "source_uploader": meta["uploader"],
             "duration": int(info["duration"]), "transcript": transcript, "is_short": is_short, "igvideo_chunks": igchunks, **caps,
         })
-        log(f"Job {job['id']}: ready for review")
+        log(f"Job {job['id']}: ready for review. AI used: " + ", ".join(f"{k}: {v}" for k, v in USED.items()))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -917,9 +1135,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--once", action="store_true", help="process the queue then exit")
     args = ap.parse_args()
-    missing = [k for k, v in {"API_URL": API_URL, "WORKER_TOKEN": TOKEN, "GEMINI_API_KEY": GEMINI_KEY}.items() if not v]
+    missing = [k for k, v in {"API_URL": API_URL, "WORKER_TOKEN": TOKEN}.items() if not v]
+    if not (GEMINI_KEY or GROQ_KEY or OPENROUTER_KEY):
+        missing.append("GEMINI_API_KEY (or GROQ_API_KEY / OPENROUTER_API_KEY)")
     if missing:
         sys.exit("Missing settings: " + ", ".join(missing))
+    log("AI services: " + ", ".join(n for n, k in [("Gemini", GEMINI_KEY), ("Groq", GROQ_KEY), ("OpenRouter", OPENROUTER_KEY)] if k)
+        + " + local Whisper backup")
 
     global RUN_DIR
     RUN_DIR = tempfile.mkdtemp(prefix="urdu_run_")
