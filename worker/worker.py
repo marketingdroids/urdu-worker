@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""
+Urdu Studio worker.
+
+Takes queued links from your dashboard, then for each video:
+  1. downloads it (yt-dlp)
+  2. transcribes + translates to Urdu with Gemini (free tier)
+  3. makes an Urdu voice-over with Microsoft Edge voices (free)
+  4. burns English subtitles and your logo onto the video (ffmpeg)
+  5. writes separate YouTube and Instagram captions
+  6. uploads the result back to the dashboard for your review
+
+Environment variables:
+  API_URL         https://yourdomain.com/studio   (no trailing slash)
+  WORKER_TOKEN    same value as worker_token in config.php
+  GEMINI_API_KEY  free key from https://aistudio.google.com/apikey
+  GEMINI_MODEL    optional, default gemini-flash-latest
+  YTDLP_COOKIES   optional, contents of a cookies.txt file (helps with Instagram/Facebook/YouTube blocks)
+  MAX_JOBS        optional, how many videos per run (default 10)
+
+Run:  python worker.py --once   (process the queue then exit; used by GitHub Actions)
+      python worker.py          (keep running and check every minute; for your own PC)
+"""
+import argparse
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+import numpy as np
+import requests
+
+# On your own PC you can put the settings in worker/.env instead of environment variables
+_env = Path(__file__).with_name(".env")
+if _env.exists():
+    for _line in _env.read_text(encoding="utf-8").splitlines():
+        if "=" in _line and not _line.strip().startswith("#"):
+            _k, _v = _line.split("=", 1)
+            os.environ.setdefault(_k.strip(), _v.strip().strip('"'))
+
+API_URL = os.environ.get("API_URL", "").rstrip("/")
+TOKEN = os.environ.get("WORKER_TOKEN", "")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-flash-latest"
+FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip() or "gemini-flash-lite-latest"
+MAX_JOBS = int(os.environ.get("MAX_JOBS", "10"))
+CHUNK_BYTES = 8 * 1024 * 1024
+AUDIO_PIECE_SECONDS = 600          # long videos are transcribed in 10-minute pieces
+SR = 24000                         # sample rate of the dub track
+MAX_SPEEDUP = 1.45                 # never speed the Urdu voice up more than this
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+# ---------------------------------------------------------------- dashboard API
+def api(action, job=None, json_body=None, data=None, params=None):
+    p = {"action": action}
+    if job is not None:
+        p["job"] = job
+    if params:
+        p.update(params)
+    headers = {"X-Worker-Token": TOKEN, "User-Agent": "urdu-studio-worker"}
+    for attempt in range(4):
+        try:
+            if json_body is None and data is None:
+                r = requests.get(f"{API_URL}/api.php", params=p, headers=headers, timeout=60)
+            elif data is not None:
+                r = requests.post(f"{API_URL}/api.php", params=p, headers=headers, data=data, timeout=300)
+            else:
+                r = requests.post(f"{API_URL}/api.php", params=p, headers=headers, json=json_body, timeout=120)
+            if r.status_code >= 500:
+                raise RuntimeError(f"server error {r.status_code}")
+            out = r.json()
+            if r.status_code != 200:
+                raise RuntimeError(out.get("error", f"HTTP {r.status_code}"))
+            return out
+        except Exception as e:
+            if attempt == 3:
+                raise
+            log(f"API {action} failed ({e}), retrying")
+            time.sleep(5 * (attempt + 1))
+
+
+def upload_file(job_id, name, path):
+    n = 0
+    with open(path, "rb") as f:
+        while True:
+            buf = f.read(CHUNK_BYTES)
+            if not buf:
+                break
+            api("chunk", job_id, data=buf, params={"name": name, "index": n})
+            n += 1
+    return n
+
+
+# ---------------------------------------------------------------- media helpers
+def run(cmd, cwd=None):
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} failed: {r.stderr[-1500:]}")
+    return r.stdout
+
+
+def probe(path):
+    out = run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,width,height:format=duration",
+               "-of", "json", str(path)])
+    d = json.loads(out)
+    v = next((s for s in d.get("streams", []) if s.get("codec_type") == "video"), {})
+    has_audio = any(s.get("codec_type") == "audio" for s in d.get("streams", []))
+    return {
+        "duration": float(d.get("format", {}).get("duration") or 0),
+        "width": int(v.get("width") or 0),
+        "height": int(v.get("height") or 0),
+        "has_audio": has_audio,
+    }
+
+
+def download(url, work):
+    import yt_dlp
+    opts = {
+        "outtmpl": str(work / "source.%(ext)s"),
+        "format": "bv*+ba/b",
+        "format_sort": ["res:1080", "ext:mp4:m4a"],
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "retries": 3,
+    }
+    cookies = os.environ.get("YTDLP_COOKIES", "").strip()
+    if cookies:
+        cf = work / "cookies.txt"
+        cf.write_text(cookies + "\n")
+        opts["cookiefile"] = str(cf)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    files = [p for p in work.glob("source.*") if p.suffix not in (".part", ".ytdl")]
+    if not files:
+        raise RuntimeError("Download finished but no video file was found.")
+    return files[0], {
+        "title": info.get("title") or "",
+        "uploader": info.get("uploader") or info.get("channel") or info.get("uploader_id") or "",
+        "description": (info.get("description") or "")[:1500],
+        "webpage_url": info.get("webpage_url") or url,
+    }
+
+
+def fmt_ts(sec, srt=True):
+    sec = max(0.0, sec)
+    h = int(sec // 3600)
+    m = int(sec % 3600 // 60)
+    s = sec % 60
+    if srt:
+        return f"{h:02d}:{m:02d}:{int(s):02d},{int(round((s - int(s)) * 1000)) % 1000:03d}"
+    return f"{h * 60 + m:02d}:{int(s):02d}"
+
+
+def parse_time(v):
+    """Accept 12.5, "12.5", "00:12.5", "1:02:03.4"."""
+    if isinstance(v, (int, float)):
+        return float(v)
+    v = str(v).strip().replace(",", ".")
+    if ":" in v:
+        total = 0.0
+        for part in v.split(":"):
+            total = total * 60 + float(part or 0)
+        return total
+    return float(v)
+
+
+# ---------------------------------------------------------------- Gemini
+def gemini_client():
+    from google import genai
+    return genai.Client(api_key=GEMINI_KEY)
+
+
+def gemini_json(client, contents, schema_hint):
+    """Call Gemini and parse JSON, with retries for rate limits and a fallback model."""
+    from google.genai import types
+    last = None
+    for attempt in range(6):
+        model = GEMINI_MODEL if attempt < 4 else FALLBACK_MODEL
+        try:
+            resp = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4),
+            )
+            text = (resp.text or "").strip()
+            text = re.sub(r"^```(?:json)?|```$", "", text).strip()
+            return json.loads(text)
+        except json.JSONDecodeError as e:
+            last = e
+            log(f"Gemini returned bad JSON, retrying ({schema_hint})")
+        except Exception as e:
+            last = e
+            msg = str(e)
+            wait = 65 if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) else 15
+            log(f"Gemini error on {model}: {msg[:200]}; waiting {wait}s")
+            time.sleep(wait)
+    raise RuntimeError(f"Gemini failed: {last}")
+
+
+TRANSCRIBE_PROMPT = """You are a professional subtitler and Urdu dubbing translator.
+Listen to this audio clip (it is {clip_len:.0f} seconds long). Transcribe every spoken sentence and translate it.
+
+Return ONLY JSON in this exact shape:
+{{"segments": [{{"start": 0.0, "end": 3.2, "en": "English sentence", "ur": "اردو جملہ"}}]}}
+
+Rules:
+- "start" and "end" are seconds from the beginning of THIS clip, as numbers.
+- One segment = one sentence or short phrase, 1 to 7 seconds long. Segments must not overlap.
+- "en": what was said, in English. If the speaker is not speaking English, translate it to English.
+- "ur": natural, spoken Pakistani Urdu in Urdu script, suitable for a voice-over. Keep it about as long as
+  the original so it can be spoken in the same time. Keep names, brands and technical terms recognisable.
+- Skip music, noise and silence. If there is no speech at all, return {{"segments": []}}.
+{extra}"""
+
+CAPTIONS_PROMPT = """You write social media copy for a Pakistani Urdu page that posts Urdu-dubbed versions of videos.
+
+Original title: {title}
+Original creator: {uploader}
+What the video says (English):
+{transcript}
+{extra}
+Write fresh, engaging copy in Urdu script (a few English keywords are fine for search). Do not copy the original title word for word.
+Return ONLY JSON:
+{{
+  "yt_title": "catchy YouTube title in Urdu, max 90 characters, no emojis at the start",
+  "yt_description": "YouTube description in Urdu: 2-3 short paragraphs summarising the video, then 3-5 hashtags on the last line",
+  "yt_tags": ["10-15 search tags, mix of Urdu and English"],
+  "ig_caption": "Instagram Reel caption in Urdu: a strong hook line, 2-4 short lines, a call to action (follow/save/share), a few emojis, then 10-15 hashtags mixing Urdu and English"
+}}"""
+
+
+def transcribe(client, audio_path, duration, work, note):
+    extra = f"- The page owner asked for this change last time, apply it: {note}" if note else ""
+    segments = []
+    pieces = max(1, int(np.ceil(duration / AUDIO_PIECE_SECONDS)))
+    for i in range(pieces):
+        offset = i * AUDIO_PIECE_SECONDS
+        clip_len = min(AUDIO_PIECE_SECONDS, duration - offset)
+        if clip_len < 1:
+            break
+        piece = work / f"piece{i}.mp3"
+        run(["ffmpeg", "-y", "-v", "error", "-ss", str(offset), "-t", str(clip_len), "-i", str(audio_path),
+             "-ac", "1", "-ar", "16000", "-b:a", "48k", str(piece)])
+        log(f"Transcribing piece {i + 1}/{pieces}")
+        f = client.files.upload(file=str(piece), config={"mime_type": "audio/mpeg"})
+        for _ in range(60):
+            state = str(getattr(f, "state", "") or "")
+            if "PROCESSING" not in state:
+                break
+            time.sleep(2)
+            f = client.files.get(name=f.name)
+        try:
+            data = gemini_json(client, [f, TRANSCRIBE_PROMPT.format(clip_len=clip_len, extra=extra)], "transcript")
+        finally:
+            try:
+                client.files.delete(name=f.name)
+            except Exception:
+                pass
+        for s in data.get("segments", []) if isinstance(data, dict) else []:
+            try:
+                st, en = parse_time(s["start"]), parse_time(s["end"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            ur, eng = str(s.get("ur", "")).strip(), str(s.get("en", "")).strip()
+            if not ur and not eng:
+                continue
+            st, en = min(st, clip_len), min(max(en, st + 0.5), clip_len)
+            segments.append({"start": st + offset, "end": en + offset, "en": eng, "ur": ur})
+    segments.sort(key=lambda s: s["start"])
+    # remove overlaps
+    for a, b in zip(segments, segments[1:]):
+        if a["end"] > b["start"]:
+            a["end"] = max(a["start"] + 0.3, b["start"])
+    return segments
+
+
+def make_captions(client, meta, segments, settings, note):
+    transcript = " ".join(s["en"] for s in segments)[:6000] or "(no speech, use the title)"
+    extra = f"\nThe page owner asked for this change: {note}\n" if note else ""
+    data = gemini_json(client, CAPTIONS_PROMPT.format(
+        title=meta["title"], uploader=meta["uploader"] or "unknown", transcript=transcript, extra=extra), "captions")
+    if not isinstance(data, dict):
+        data = {}
+    tags = data.get("yt_tags") or []
+    if isinstance(tags, str):
+        tags = [t.strip() for t in tags.split(",")]
+    yt_desc = str(data.get("yt_description", "")).strip()
+    ig = str(data.get("ig_caption", "")).strip()
+
+    credit = ""
+    if settings.get("credit_original") and meta["uploader"]:
+        credit = f"🎬 اصل ویڈیو / Original: {meta['uploader']}"
+    footer = (settings.get("caption_footer") or "").strip()
+    yt_tail = [x for x in [credit + (f"\n{meta['webpage_url']}" if credit else ""), footer] if x]
+    ig_tail = [x for x in [credit, footer] if x]
+    if yt_tail:
+        yt_desc = (yt_desc + "\n\n" + "\n".join(yt_tail)).strip()
+    if ig_tail:
+        ig = (ig + "\n\n" + "\n".join(ig_tail)).strip()
+
+    return {
+        "yt_title": str(data.get("yt_title", "")).strip()[:100] or meta["title"][:100],
+        "yt_description": yt_desc,
+        "yt_tags": ", ".join(str(t).strip().lstrip("#") for t in tags if str(t).strip()),
+        "ig_caption": ig[:2200],
+    }
+
+
+# ---------------------------------------------------------------- Urdu voice
+async def _tts_all(segments, voice, work):
+    import edge_tts
+    sem = asyncio.Semaphore(4)
+
+    async def one(i, text):
+        out = work / f"tts{i}.mp3"
+        async with sem:
+            for attempt in range(4):
+                try:
+                    await edge_tts.Communicate(text, voice).save(str(out))
+                    if out.exists() and out.stat().st_size > 0:
+                        return
+                except Exception as e:
+                    log(f"TTS retry {i}: {e}")
+                    await asyncio.sleep(3 * (attempt + 1))
+        raise RuntimeError(f"Urdu voice failed for line {i + 1}")
+
+    await asyncio.gather(*(one(i, s["ur"]) for i, s in enumerate(segments) if s["ur"]))
+
+
+def decode_pcm(path, tempo=1.0):
+    filters = []
+    t = tempo
+    while t > 2.0:
+        filters.append("atempo=2.0")
+        t /= 2.0
+    if abs(t - 1.0) > 0.01:
+        filters.append(f"atempo={t:.3f}")
+    cmd = ["ffmpeg", "-v", "error", "-i", str(path)]
+    if filters:
+        cmd += ["-filter:a", ",".join(filters)]
+    cmd += ["-f", "s16le", "-ac", "1", "-ar", str(SR), "-"]
+    raw = subprocess.run(cmd, capture_output=True, check=True).stdout
+    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def build_dub(segments, voice, duration, work):
+    asyncio.run(_tts_all(segments, voice, work))
+    track = np.zeros(int((duration + 30) * SR), dtype=np.float32)
+    cursor = 0.0  # where the previous line finished
+    for i, s in enumerate(segments):
+        p = work / f"tts{i}.mp3"
+        if not s["ur"] or not p.exists():
+            continue
+        pcm = decode_pcm(p)
+        length = len(pcm) / SR
+        next_start = segments[i + 1]["start"] if i + 1 < len(segments) else duration
+        start = max(s["start"], cursor)
+        slot = max(0.4, next_start - start)
+        if length > slot:
+            tempo = min(MAX_SPEEDUP, length / slot)
+            pcm = decode_pcm(p, tempo)
+            length = len(pcm) / SR
+        a = int(start * SR)
+        b = min(len(track), a + len(pcm))
+        track[a:b] += pcm[: b - a]
+        cursor = start + length + 0.05
+    track = track[: int(max(duration, cursor) * SR)]
+    peak = float(np.max(np.abs(track))) if track.size else 0
+    if peak > 0.98:
+        track *= 0.98 / peak
+    out = work / "dub.wav"
+    import wave
+    with wave.open(str(out), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SR)
+        w.writeframes((track * 32767).astype(np.int16).tobytes())
+    return out
+
+
+# ---------------------------------------------------------------- final video
+def write_srt(segments, path):
+    lines = []
+    n = 0
+    for s in segments:
+        if not s["en"]:
+            continue
+        n += 1
+        lines += [str(n), f"{fmt_ts(s['start'])} --> {fmt_ts(s['end'])}", s["en"], ""]
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return n > 0
+
+
+def render(src, info, dub, has_subs, logo, settings, work):
+    w, h = info["width"] or 1280, info["height"] or 720
+    inputs = ["-i", str(src)]
+    idx = 1
+    dub_idx = logo_idx = None
+    if dub:
+        inputs += ["-i", str(dub)]
+        dub_idx = idx
+        idx += 1
+    if logo:
+        inputs += ["-loop", "1", "-i", str(logo)]
+        logo_idx = idx
+        idx += 1
+
+    fc = []
+    v = "[0:v]"
+    if has_subs:
+        size = int(settings.get("subtitle_size") or 14)
+        style = (f"FontName=DejaVu Sans,Fontsize={size},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+                 f"BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=0,MarginV=28,Alignment=2")
+        fc.append(f"{v}subtitles=subs.srt:force_style='{style}'[vs]")
+        v = "[vs]"
+    if logo_idx is not None:
+        lw = max(24, int(w * float(settings.get("logo_size_pct") or 12) / 100)) // 2 * 2
+        op = min(1.0, max(0.1, float(settings.get("logo_opacity") or 0.9)))
+        m = max(10, int(min(w, h) * 0.03))
+        pos = settings.get("logo_position") or "top-right"
+        x = f"{m}" if "left" in pos else f"W-w-{m}"
+        y = f"{m}" if "top" in pos else f"H-h-{m}"
+        fc.append(f"[{logo_idx}:v]scale={lw}:-1,format=rgba,colorchannelmixer=aa={op:.2f}[lg]")
+        fc.append(f"{v}[lg]overlay={x}:{y}:shortest=1[vl]")
+        v = "[vl]"
+    if v == "[0:v]":
+        fc.append("[0:v]null[vout]")
+    else:
+        fc[-1] = fc[-1].rsplit("[", 1)[0] + "[vout]"
+
+    bg = float(settings.get("bg_volume") or 0)
+    if dub_idx is not None and info["has_audio"] and bg > 0:
+        fc.append(f"[0:a]volume={bg:.3f}[bg]")
+        fc.append(f"[bg][{dub_idx}:a]amix=inputs=2:duration=first:normalize=0[aout]")
+        amap = "[aout]"
+    elif dub_idx is not None:
+        fc.append(f"[{dub_idx}:a]apad[aout]")
+        amap = "[aout]"
+    elif info["has_audio"]:
+        amap = "0:a"
+    else:
+        amap = None
+
+    out = work / "final.mp4"
+    cmd = ["ffmpeg", "-y", "-v", "error"] + inputs + ["-filter_complex", ";".join(fc), "-map", "[vout]"]
+    if amap:
+        cmd += ["-map", amap, "-c:a", "aac", "-b:a", "128k", "-ar", "44100"]
+    cmd += ["-t", f"{info['duration']:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+            "-pix_fmt", "yuv420p", "-r", "30", "-movflags", "+faststart", "final.mp4"]
+    run(cmd, cwd=work)
+
+    thumb = work / "thumb.jpg"
+    run(["ffmpeg", "-y", "-v", "error", "-ss", f"{min(2.0, info['duration'] / 3):.2f}", "-i", "final.mp4",
+         "-frames:v", "1", "-vf", "scale=480:-2", "thumb.jpg"], cwd=work)
+    return out, thumb
+
+
+# ---------------------------------------------------------------- one job
+def process(job, settings):
+    work = Path(tempfile.mkdtemp(prefix=f"job{job['id']}_"))
+    try:
+        log(f"Job {job['id']}: downloading {job['url']}")
+        src, meta = download(job["url"], work)
+        info = probe(src)
+        log(f"Downloaded: {meta['title'][:60]!r} {info['width']}x{info['height']} {info['duration']:.0f}s")
+
+        client = gemini_client()
+        segments = []
+        if info["has_audio"]:
+            audio = work / "audio.mp3"
+            run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", str(audio)])
+            segments = transcribe(client, audio, info["duration"], work, job.get("note"))
+        log(f"{len(segments)} spoken lines found")
+
+        dub = build_dub(segments, settings.get("voice") or "ur-PK-AsadNeural", info["duration"], work) \
+            if any(s["ur"] for s in segments) else None
+        has_subs = write_srt(segments, work / "subs.srt")
+
+        logo = None
+        if settings.get("logo_url"):
+            r = requests.get(settings["logo_url"], timeout=60)
+            r.raise_for_status()
+            logo = work / ("logo" + Path(settings["logo_url"]).suffix)
+            logo.write_bytes(r.content)
+
+        log("Rendering video")
+        final, thumb = render(src, info, dub, has_subs, logo, settings, work)
+
+        log("Writing captions")
+        caps = make_captions(client, meta, segments, settings, job.get("note"))
+
+        log(f"Uploading {final.stat().st_size / 1e6:.1f} MB")
+        vchunks = upload_file(job["id"], "video", final)
+        tchunks = upload_file(job["id"], "thumb", thumb)
+        transcript = "\n".join(f"[{fmt_ts(s['start'], False)}] {s['en']}\n        {s['ur']}" for s in segments)
+        api("finish", job["id"], json_body={
+            "video_chunks": vchunks, "thumb_chunks": tchunks,
+            "source_title": meta["title"], "source_uploader": meta["uploader"],
+            "duration": int(info["duration"]), "transcript": transcript, **caps,
+        })
+        log(f"Job {job['id']}: ready for review")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def friendly_error(e):
+    msg = str(e)
+    if "Sign in to confirm" in msg or "bot" in msg.lower():
+        return ("The site blocked the download from this server. Add your browser cookies as the YTDLP_COOKIES secret, "
+                "or run the worker on your own PC. Details: " + msg[-300:])
+    if "login" in msg.lower() and ("instagram" in msg.lower() or "facebook" in msg.lower()):
+        return "Instagram/Facebook needs a login for this video. Add YTDLP_COOKIES. Details: " + msg[-300:]
+    return msg[-1500:]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--once", action="store_true", help="process the queue then exit")
+    args = ap.parse_args()
+    missing = [k for k, v in {"API_URL": API_URL, "WORKER_TOKEN": TOKEN, "GEMINI_API_KEY": GEMINI_KEY}.items() if not v]
+    if missing:
+        sys.exit("Missing settings: " + ", ".join(missing))
+
+    done = 0
+    while True:
+        res = api("next")
+        job = res.get("job")
+        if not job:
+            if args.once:
+                log("Queue empty, exiting")
+                return
+            time.sleep(60)
+            continue
+        try:
+            process(job, res.get("settings") or {})
+        except Exception as e:
+            traceback.print_exc()
+            try:
+                api("fail", job["id"], json_body={"error": friendly_error(e)})
+            except Exception:
+                pass
+        done += 1
+        if args.once and done >= MAX_JOBS:
+            log(f"Processed {done} videos, stopping for this run")
+            return
+
+
+if __name__ == "__main__":
+    main()
