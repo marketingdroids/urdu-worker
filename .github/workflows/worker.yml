@@ -32,16 +32,20 @@ jobs:
       - name: Install Python packages
         run: pip install -r worker/requirements.txt
 
-      - name: Install voice remover
+      - name: Install voice remover and voice matching
         run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install demucs
+          pip install coqui-tts || echo "Voice matching could not be installed; normal Urdu voices will be used"
 
-      - name: Cache voice remover model
+      - name: Cache AI voice models
         uses: actions/cache@v4
         with:
-          path: ~/.cache/torch/hub
-          key: demucs-htdemucs-v1
+          path: |
+            ~/.cache/torch/hub
+            ~/.local/share/tts
+            ~/.cache/huggingface
+          key: voice-models-v2
 
       - name: Process queue
         env:
