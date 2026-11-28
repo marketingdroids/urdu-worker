@@ -362,16 +362,20 @@ What the video says (English):
 LANGUAGE: {lang}
 
 Rules:
-- Do not copy the original title word for word. Write a fresh, curiosity-driven title.
+- Write like a real Pakistani creator talking to friends, NOT like an AI or an ad. Plain, specific, a bit of personality.
+- BANNED words and phrases (they sound like AI): epic, legendary, ultimate, unleash, unleashes, showcases, hilarious,
+  "you won't believe", "get ready", "witness", "dive into", "jaw-dropping", "mind-blowing", "insane", "in this video",
+  "this iconic scene", "masterpiece", "a must-watch", "buckle up". No more than 2 emojis in the whole Instagram caption.
+- Do not copy the original title word for word. Write a fresh, curiosity-driven title about the specific moment.
 - Put the strongest search keywords (the topic, people, places, brands) early in the title and the first line of the description.
 - {urdu_rule}
 - {short_rules}
-Return ONLY JSON:
+{style_examples}Return ONLY JSON:
 {{
   "yt_title": "YouTube title, max {title_max} characters, no emoji at the start",
   "yt_description": "YouTube description: first line is a keyword-rich summary, then 1-2 short paragraphs, then 3-5 hashtags on the last line",
   "yt_tags": ["12-18 search tags: specific topic keywords first, then broader ones, plus Urdu-related ones like 'urdu', 'in urdu'"],
-  "ig_caption": "Instagram Reel caption: a strong hook line, 2-4 short lines, a call to action (follow/save/share), a few emojis, then 10-15 hashtags"
+  "ig_caption": "Instagram Reel caption: a short hook line, 1-3 short lines, a simple call to action, then 8-12 hashtags"
 }}"""
 
 CAPTION_LANG = {
@@ -537,6 +541,9 @@ def make_captions(client, meta, segments, settings, note, is_short=False, contex
                      "#Shorts in the description hashtags." if is_short else
                      "This is a regular YouTube video: the title can be descriptive."),
         title_max=60 if is_short else 90,
+        style_examples=(f"- Match the tone and style of these captions the page owner wrote themselves "
+                        f"(style only; don't copy their topics):\n{settings['caption_style'][:1500]}\n"
+                        if (settings.get("caption_style") or "").strip() else ""),
         about=("posts Urdu-dubbed versions of videos for viewers in Pakistan and the Urdu-speaking world" if dubbed
                else "posts entertaining videos for viewers in Pakistan and worldwide"),
         urdu_rule=('Mention naturally that this is in Urdu (e.g. "in Urdu", "Urdu dubbed"), because people search for that.'
@@ -580,25 +587,182 @@ def make_captions(client, meta, segments, settings, note, is_short=False, contex
     }
 
 
-# ---------------------------------------------------------------- Urdu voice
-async def _tts_all(segments, voice, work):
+# ---------------------------------------------------------------- dub script (adapted, not word-for-word)
+CHARS_PER_SEC = 13.5     # how much Urdu the voice says per second at normal speed
+
+DUB_PROMPT_CHARACTERS = """You are a professional Pakistani dubbing writer. Rewrite these lines as an Urdu DUB SCRIPT
+for a Pakistani audience. This is not a translation exercise: write what a good Pakistani dubbing artist or
+YouTuber would actually SAY.
+
+Video: {title}
+{extra}
+Style rules:
+- Everyday spoken Urdu (bol-chaal), the way people talk in Karachi/Lahore. NEVER bookish, formal or news-style Urdu
+  (avoid words like "nihayat", "lihaza", "bilkul durust", "is amr", "mohtaram").
+- Use the English words Pakistanis normally mix in (power, level, fight, plan, sorry, okay, please, seriously, boss).
+- "tum"/"tu" between friends, rivals and enemies; "aap" only for real respect.
+- Keep the meaning, attitude, emotion and jokes. Adapt jokes and idioms to Pakistani equivalents. Insults stay clean but punchy.
+- Keep character names, attack names and catchphrases as they are (e.g. "Kamehameha!", "Final Flash").
+- Short shouts stay short ("Kya?!", "Nahin!", "Ruko!", "Chalo!").
+- LENGTH IS CRITICAL: each line has a time limit; never go over its "max" characters. Shorter is better than longer.
+- Write in Urdu script.
+
+For every line also say who speaks:
+- "spk": a letter for the character (A, B, C...). The same character always gets the same letter, across all lines.
+- "g": "m" (man), "f" (woman) or "c" (child / small high voice).
+- "emo": one of neutral, happy, excited, angry, shouting, sad, scared, whisper, sarcastic, calm.
+
+Return ONLY JSON: {{"lines": [{{"i": 1, "ur": "...", "spk": "A", "g": "m", "emo": "angry"}}]}} with one item per input line.
+
+Lines (i | seconds | max characters | English):
+{lines}"""
+
+DUB_PROMPT_NARRATOR = """You are a popular Pakistani storytelling/recap YouTuber. Write an Urdu NARRATION over this video,
+in your own words, like the best Urdu recap channels: tell the viewer what is happening and why it matters,
+add short reactions and commentary ("aur yahan se kahani palat jaati hai...", "socho zara...", "ab dekho kya hota hai").
+This must feel like YOUR content, not a translation of the dialogue.
+
+Video: {title}
+{extra}
+Rules:
+- Everyday spoken Urdu, warm and engaging, never bookish or formal. Normal English words are fine.
+- Third person ("Goku ab apni poori power laga deta hai"), present tense, short sentences.
+- One narration line per input line, written for that moment. LENGTH IS CRITICAL: never go over its "max" characters.
+- Leave "ur" EMPTY ("") for 1-3 iconic moments where viewers should hear the original line (a famous shout, attack name or punchline).
+- Keep names and attack names as they are. Urdu script.
+
+Return ONLY JSON: {{"lines": [{{"i": 1, "ur": "...", "emo": "excited"}}]}} with one item per input line.
+"emo" is one of neutral, happy, excited, angry, sad, scared, whisper, sarcastic, calm (the narrator's tone).
+
+Lines (i | seconds | max characters | what is said in the original):
+{lines}"""
+
+
+def adapt_script(client, segments, duration, title, style, note):
+    """Rewrite the Urdu lines as a natural, time-fitted dub script and tag speaker / gender / emotion."""
+    if not segments:
+        return segments
+    extra = f"The page owner asked: {note}" if note else ""
+    prompt_t = DUB_PROMPT_NARRATOR if style == "narrator" else DUB_PROMPT_CHARACTERS
+    for k in range(0, len(segments), 50):
+        batch = segments[k:k + 50]
+        rows = []
+        for n, sg in enumerate(batch):
+            nxt = segments[k + n + 1]["start"] if k + n + 1 < len(segments) else duration
+            slot = max(0.6, min(nxt, sg["end"] + 1.2) - sg["start"])   # it may run a little into the pause after
+            sg["_max"] = max(6, int(slot * CHARS_PER_SEC))
+            rows.append(f"{n + 1} | {slot:.1f}s | max {sg['_max']} | {sg['en'] or sg['ur']}")
+        try:
+            data = ai_json(client, prompt_t.format(title=title, extra=extra, lines="\n".join(rows)), "dub script")
+        except Exception as e:
+            log(f"Dub script rewrite failed ({str(e)[:150]}), using the plain translation")
+            continue
+        items = data.get("lines", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        by_i = {}
+        for pos, it in enumerate(items):
+            if isinstance(it, dict):
+                try:
+                    by_i[int(it.get("i", pos + 1))] = it
+                except (TypeError, ValueError):
+                    pass
+        for n, sg in enumerate(batch):
+            it = by_i.get(n + 1)
+            if not it:
+                continue
+            ur = str(it.get("ur", "")).strip()
+            if ur or style == "narrator":
+                sg["ur"] = ur
+            sg["spk"] = "N" if style == "narrator" else (str(it.get("spk") or "A").strip()[:3].upper() or "A")
+            sg["g"] = str(it.get("g") or "m").strip().lower()[:1]
+            sg["emo"] = str(it.get("emo") or "neutral").strip().lower()
+    for sg in segments:
+        sg.pop("_max", None)
+    return segments
+
+
+# ---------------------------------------------------------------- Urdu voices
+URDU_VOICES = {"m": ["ur-PK-AsadNeural", "ur-IN-SalmanNeural"], "f": ["ur-PK-UzmaNeural", "ur-IN-GulNeural"]}
+# rate %, pitch Hz, volume %  (edge-tts prosody per emotion)
+EMOTION_PROSODY = {
+    "neutral": (0, 0, 0), "calm": (-6, -2, -5), "happy": (6, 4, 5), "excited": (10, 6, 10),
+    "angry": (6, -3, 15), "shouting": (8, 2, 25), "sad": (-10, -5, -10), "scared": (8, 6, -5),
+    "whisper": (-6, -2, -35), "sarcastic": (-4, 2, 0),
+}
+PITCH_VARIANTS = [0, -8, 9, -14, 14]
+MAX_TTS_RATE = 45            # % faster at most when a line has to fit its time
+
+
+def assign_voices(segments, settings):
+    """One consistent voice per character: (voice, base pitch Hz). Different characters sound different."""
+    main = settings.get("voice") or "ur-PK-AsadNeural"
+    female = settings.get("voice_female") or "ur-PK-UzmaNeural"
+    order = {"m": [main] + [v for v in URDU_VOICES["m"] if v != main],
+             "f": [female] + [v for v in URDU_VOICES["f"] if v != female]}
+    if main in URDU_VOICES["f"]:
+        order["m"] = URDU_VOICES["m"]
+    used = {"m": 0, "f": 0, "c": 0}
+    voices = {}
+    for sg in segments:
+        spk = sg.get("spk") or "A"
+        if spk in voices:
+            continue
+        if spk == "N":                                   # narrator: the voice chosen in Settings
+            voices[spk] = (main, 0)
+            continue
+        g = sg.get("g") if sg.get("g") in ("m", "f", "c") else "m"
+        n = used[g]
+        used[g] += 1
+        if g == "c":
+            voices[spk] = (order["f"][n % 2], 22 + 6 * (n // 2))
+        else:
+            lst = order[g]
+            voices[spk] = (lst[n % len(lst)], PITCH_VARIANTS[(n // len(lst)) % len(PITCH_VARIANTS)])
+    return voices
+
+
+def _fmt_prosody(rate, pitch, vol):
+    return f"{int(rate):+d}%", f"{int(pitch):+d}Hz", f"{int(max(-90, min(90, vol))):+d}%"
+
+
+async def _tts_one(text, voice, rate, pitch, vol, out):
     import edge_tts
+    r, p, v = _fmt_prosody(rate, pitch, vol)
+    for attempt in range(4):
+        try:
+            await edge_tts.Communicate(text, voice, rate=r, pitch=p, volume=v).save(str(out))
+            if out.exists() and out.stat().st_size > 0:
+                return
+        except Exception as e:
+            log(f"TTS retry: {e}")
+            await asyncio.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"Urdu voice failed for: {text[:40]}")
+
+
+def audio_len(path):
+    return len(decode_pcm(path)) / SR
+
+
+async def _tts_all(segments, voices, duration, work):
+    """Speak every line with its character's voice and emotion; re-speak faster (naturally) if it doesn't fit."""
     sem = asyncio.Semaphore(4)
 
-    async def one(i, text):
+    async def one(i, sg):
+        voice, base_pitch = voices.get(sg.get("spk") or "A", (voices.get("A") or ("ur-PK-AsadNeural", 0)))
+        rate, dp, vol = EMOTION_PROSODY.get(sg.get("emo") or "neutral", (0, 0, 0))
         out = work / f"tts{i}.mp3"
+        nxt = segments[i + 1]["start"] if i + 1 < len(segments) else duration
+        slot = max(0.5, min(nxt, sg["end"] + 1.2) - sg["start"])
         async with sem:
-            for attempt in range(4):
-                try:
-                    await edge_tts.Communicate(text, voice).save(str(out))
-                    if out.exists() and out.stat().st_size > 0:
-                        return
-                except Exception as e:
-                    log(f"TTS retry {i}: {e}")
-                    await asyncio.sleep(3 * (attempt + 1))
-        raise RuntimeError(f"Urdu voice failed for line {i + 1}")
+            await _tts_one(sg["ur"], voice, rate, base_pitch + dp, vol, out)
+            length = await asyncio.to_thread(audio_len, out)
+            if length > slot * 1.03 and rate < MAX_TTS_RATE:
+                need = (100 + rate) * length / slot - 100
+                rate2 = int(min(MAX_TTS_RATE, need + 3))
+                if rate2 > rate:
+                    await _tts_one(sg["ur"], voice, rate2, base_pitch + dp, vol, out)
+        sg["_slot"] = slot
 
-    await asyncio.gather(*(one(i, s["ur"]) for i, s in enumerate(segments) if s["ur"]))
+    await asyncio.gather(*(one(i, sg) for i, sg in enumerate(segments) if sg["ur"]))
 
 
 def decode_pcm(path, tempo=1.0):
@@ -617,38 +781,132 @@ def decode_pcm(path, tempo=1.0):
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
-def build_dub(segments, voice, duration, work):
-    asyncio.run(_tts_all(segments, voice, work))
+def write_wav(path, pcm, sr=SR):
+    import wave
+    pcm = np.clip(pcm, -1, 1)
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes((pcm * 32767).astype(np.int16).tobytes())
+
+
+# ---------------------------------------------------------------- voice matching (OpenVoice V2, MIT licence)
+_VC = None
+
+
+def get_voice_converter():
+    """Loads OpenVoice V2 (via coqui-tts) once. Returns None if it isn't available."""
+    global _VC
+    if _VC is None:
+        try:
+            from TTS.api import TTS
+            _VC = TTS("voice_conversion_models/multilingual/multi-dataset/openvoice_v2")
+            log("Voice matching ready (OpenVoice V2)")
+        except Exception as e:
+            log(f"Voice matching not available ({str(e)[:200]}); using normal Urdu voices")
+            _VC = False
+    return _VC or None
+
+
+def match_voices(segments, vocals_wav, work):
+    """Make each character's Urdu lines sound like that character's original voice."""
+    vc = get_voice_converter()
+    if not vc or vocals_wav is None:
+        return 0
+    vocals = decode_pcm(vocals_wav)
+    refs = {}
+    for sg in segments:
+        spk = sg.get("spk")
+        if not spk or spk == "N":
+            continue
+        a, b = int(sg["start"] * SR), int(min(sg["end"], sg["start"] + 8) * SR)
+        piece = vocals[a:b]
+        if piece.size and float(np.sqrt(np.mean(piece ** 2))) > 0.02:     # skip near-silent / music-only bits
+            refs.setdefault(spk, []).append(piece)
+    done = 0
+    for spk, pieces in refs.items():
+        ref = np.concatenate(pieces)[: SR * 25]
+        if len(ref) < SR * 2:                    # under 2 seconds of clean voice: not enough to copy reliably
+            continue
+        peak = float(np.max(np.abs(ref))) or 1.0
+        ref_path = work / f"ref_{spk}.wav"
+        write_wav(ref_path, ref * (0.9 / peak))
+        for i, sg in enumerate(segments):
+            src = work / f"tts{i}.mp3"
+            if sg.get("spk") != spk or not sg["ur"] or not src.exists():
+                continue
+            out = work / f"vc{i}.wav"
+            try:
+                vc.voice_conversion_to_file(source_wav=str(src), target_wav=str(ref_path), file_path=str(out))
+                pcm = decode_pcm(out)
+                rms = float(np.sqrt(np.mean(pcm ** 2))) if pcm.size else 0
+                if pcm.size and np.isfinite(rms) and rms > 0.005:
+                    sg["_vc"] = out
+                    done += 1
+            except Exception as e:
+                log(f"Voice matching skipped a line: {str(e)[:120]}")
+    return done
+
+
+# ---------------------------------------------------------------- build the dub track
+def build_dub(segments, settings, duration, work, vocals_wav=None, style="characters"):
+    voices = assign_voices(segments, settings)
+    asyncio.run(_tts_all(segments, voices, duration, work))
+    if style != "narrator" and settings.get("voice_match", True) and vocals_wav is not None:
+        n = match_voices(segments, vocals_wav, work)
+        log(f"Voice matching: {n} lines now sound like the original characters")
+
     track = np.zeros(int((duration + 30) * SR), dtype=np.float32)
-    cursor = 0.0  # where the previous line finished
+    spoken = np.zeros_like(track, dtype=bool)          # where the Urdu voice is talking
+    cursor = 0.0
     for i, s in enumerate(segments):
-        p = work / f"tts{i}.mp3"
-        if not s["ur"] or not p.exists():
+        p = s.get("_vc") or (work / f"tts{i}.mp3")
+        if not s["ur"] or not Path(p).exists():
             continue
         pcm = decode_pcm(p)
         length = len(pcm) / SR
-        next_start = segments[i + 1]["start"] if i + 1 < len(segments) else duration
         start = max(s["start"], cursor)
-        slot = max(0.4, next_start - start)
-        if length > slot:
-            tempo = min(MAX_SPEEDUP, length / slot)
+        nxt = segments[i + 1]["start"] if i + 1 < len(segments) else duration + 5
+        slot = max(0.4, nxt - start)
+        if length > slot * 1.02:                       # still too long: small extra speed-up, then allow a slight overlap
+            tempo = min(1.2, length / slot)
             pcm = decode_pcm(p, tempo)
             length = len(pcm) / SR
+        fade = min(len(pcm) // 4, int(0.015 * SR))
+        if fade > 0:
+            pcm[:fade] *= np.linspace(0, 1, fade)
+            pcm[-fade:] *= np.linspace(1, 0, fade)
         a = int(start * SR)
         b = min(len(track), a + len(pcm))
         track[a:b] += pcm[: b - a]
-        cursor = start + length + 0.05
+        spoken[max(0, int((s["start"] - 0.08) * SR)): min(len(track), max(b, int((s["end"] + 0.08) * SR)))] = True
+        cursor = start + length + 0.06
+
+    # Keep the original non-speech voice sounds (shouts, laughs, screams, breaths) where nobody is dubbed.
+    # Narrator style: the original voices stay quietly under the narration, and at full volume in the moments left undubbed.
+    if vocals_wav is not None:
+        try:
+            vox = decode_pcm(vocals_wav)[: len(track)]
+            gain = np.where(spoken[: len(vox)], 0.12 if style == "narrator" else 0.0,
+                            1.0 if style == "narrator" else 0.85).astype(np.float32)
+            k = int(0.06 * SR)                                       # smooth the on/off edges
+            gain = np.convolve(gain, np.ones(k, dtype=np.float32) / k, mode="same")
+            track[: len(vox)] += vox * gain
+        except Exception as e:
+            log(f"Couldn't keep the original voice sounds: {str(e)[:120]}")
+
     track = track[: int(max(duration, cursor) * SR)]
-    peak = float(np.max(np.abs(track))) if track.size else 0
-    if peak > 0.98:
-        track *= 0.98 / peak
+    raw = work / "dub_raw.wav"
+    write_wav(raw, track / max(1.0, float(np.max(np.abs(track))) / 0.98) if track.size else track)
+    # Light polish so it sounds like a studio dub: rumble cut, gentle compression, clarity, steady loudness
     out = work / "dub.wav"
-    import wave
-    with wave.open(str(out), "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(SR)
-        w.writeframes((track * 32767).astype(np.int16).tobytes())
+    try:
+        run(["ffmpeg", "-y", "-v", "error", "-i", str(raw), "-af",
+             "highpass=f=70,acompressor=threshold=-20dB:ratio=3:attack=8:release=180:makeup=2,"
+             "equalizer=f=3000:t=q:w=1.2:g=2.5,alimiter=limit=0.95", "-ar", str(SR), str(out)])
+    except Exception:
+        shutil.copy(raw, out)
     return out
 
 
@@ -797,8 +1055,12 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vert
         amap = "[aout]"
     elif music_idx is not None:
         mv = min(1.0, max(0.05, float(settings.get("music_volume") or 0.5)))
-        fc.append(f"[{music_idx}:a]volume={mv:.3f}[bg]")
-        fc.append(f"[bg][{dub_idx}:a]amix=inputs=2:duration=first:normalize=0[aout]")
+        # The music & effects dip a little whenever the Urdu voice speaks (like a real dub mix)
+        fmt = "aformat=sample_rates=48000:channel_layouts=stereo"
+        fc.append(f"[{music_idx}:a]{fmt},volume={mv:.3f}[bg]")
+        fc.append(f"[{dub_idx}:a]{fmt},asplit=2[dv][dk]")
+        fc.append("[bg][dk]sidechaincompress=threshold=0.04:ratio=4:attack=20:release=400:makeup=1[bgd]")
+        fc.append("[bgd][dv]amix=inputs=2:duration=first:normalize=0[aout]")
         amap = "[aout]"
     elif dub_idx is not None and settings.get("bg_mode") == "faint" and info["has_audio"] and bg > 0:
         fc.append(f"[0:a]volume={bg:.3f}[bg]")
@@ -996,6 +1258,84 @@ def process_episode(job, settings):
 
 
 # ---------------------------------------------------------------- one video or clip
+class LogoFound(RuntimeError):
+    pass
+
+
+def inspect_and_clean(src, info, settings, work):
+    """Logo check and removal of a talking person / reaction cam. Returns (src, info, warning, changed)."""
+    check = settings.get("logo_check") or "stop"
+    clean = settings.get("remove_talking", True)
+    if (check == "off" and not clean) or info["duration"] < 2:
+        return src, info, "", False
+    try:
+        import scene_tools as ST
+        warning = ""
+        times, frames, size = ST.sample_frames(src, info["duration"])
+        if check != "off":
+            lg = ST.find_logo(frames)
+            if lg:
+                msg = f"Original creator's logo or watermark found ({lg['where']} of the video)."
+                if check == "stop":
+                    raise LogoFound(msg + " The video wasn't processed. Use a version without a logo, or change "
+                                          "Settings → Video & voice → Logo check to 'Warn only'.")
+                warning = msg + " Check it before publishing. Auto-publish is off for this video."
+                log(warning)
+        del frames
+        if clean:
+            t2, f2, _ = ST.sample_frames(src, info["duration"], width=960, max_frames=120)
+            plan = ST.find_talking(t2, f2, size)
+            del f2
+            out = ST.apply_cleanup(src, info, plan, work / "cleaned.mkv")
+            if out:
+                what = []
+                if plan.get("crop"):
+                    what.append("cropped to the scene")
+                if plan.get("cut"):
+                    what.append(f"cut {sum(b - a for a, b in plan['cut']):.0f}s of talking")
+                log(f"Found {plan['why']}: " + ", ".join(what))
+                return out, probe(out), warning, True
+        return src, info, warning, False
+    except LogoFound:
+        raise
+    except Exception as e:
+        log(f"Video check skipped ({str(e)[:200]})")
+        return src, info, "", False
+
+
+def make_cinematic_edit(src, info, settings, work):
+    """Beat-synced edit: best moments cut on the music's beats, punch-in zooms, flashes, cinematic colour."""
+    import scene_tools as ST
+    tracks = settings.get("music") or []
+    if not tracks:
+        raise RuntimeError("Cinematic edit needs music. Add tracks in Music → Your library.")
+    track = random.choice(tracks)
+    r = requests.get(track["url"], timeout=120)
+    r.raise_for_status()
+    music = work / ("editmusic" + (Path(track["url"]).suffix or ".mp3"))
+    music.write_bytes(r.content)
+    log(f"Cinematic edit with: {track['name']}")
+    beats, tempo, mlen = ST.beat_times(music)
+    mt, mv = ST.motion_curve(src, info["duration"])
+    cuts = ST.scene_cuts(src)
+    target = float(settings.get("edit_length") or 30)
+    t0, plan = ST.plan_edit(info["duration"], mt, mv, cuts, beats, tempo, mlen, target)
+    if not plan:
+        raise RuntimeError("This video is too short for a cinematic edit with that track. Use a longer video.")
+    w, h = info["width"], info["height"]
+    if min(w, h) > 1080:                       # keep the edit fast: max 1080p before the final render
+        k = 1080 / min(w, h)
+        w, h = int(w * k) // 2 * 2, int(h * k) // 2 * 2
+    fps = 30 if (info.get("fps") or 30) <= 31 else 60
+    edit = ST.render_edit(src, plan, (w, h), fps, work)
+    total = sum(d for _, d in plan)
+    trimmed = work / "edit_music.wav"
+    run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t0:.3f}", "-i", str(music), "-t", f"{total:.3f}",
+         "-af", f"afade=t=out:st={max(0.0, total - 1.5):.2f}:d=1.5", "-ac", "2", "-ar", "48000", str(trimmed)])
+    log(f"Edit: {len(plan)} shots, {total:.0f}s, {tempo:.0f} BPM")
+    return edit, probe(edit), trimmed, track.get("credit") or ""
+
+
 def process(job, settings):
     kind = job.get("kind") or "video"
     if kind == "episode":
@@ -1023,25 +1363,54 @@ def process(job, settings):
 
         info = probe(src)
         log(f"Video: {meta['title'][:60]!r} {info['width']}x{info['height']} {info['duration']:.0f}s")
+        pmode = job.get("process_mode") or "dub"
 
-        if kind == "clip" and job.get("segments") is not None and not job.get("note"):
+        # Someone else's logo? Reaction cam / talking person? (OpenCV + PySceneDetect)
+        warning, changed = "", False
+        src, info, warning, changed = inspect_and_clean(src, info, settings, work)
+
+        # YouTube Shorts rule: Shorts over 1 minute with ANY copyright claim are blocked worldwide.
+        # The original music stays in "Urdu dub" and "As it is", so keep those Shorts under 60 seconds.
+        will_be_short = info["duration"] <= 180 and (info["height"] >= info["width"] or kind == "clip"
+                                                    or (settings.get("shorts_mode") or "vertical") == "vertical")
+        if (settings.get("shorts_limit_60", True) and pmode in ("dub", "asis") and will_be_short
+                and info["duration"] > 59.5):
+            log(f"Trimming to 59 seconds (YouTube Shorts music rule; the original was {info['duration']:.0f}s)")
+            cut = work / "under60.mkv"
+            run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-t", "59", "-map", "0:v:0", "-map", "0:a:0?",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "8", "-c:a", "pcm_s16le", str(cut)])
+            src, info, changed = cut, probe(cut), True
+
+        if pmode == "edit":
+            segments = []                     # an edit is set to music: no dialogue needed
+        elif kind == "clip" and job.get("segments") is not None and not job.get("note") and not changed:
             segments = job["segments"]       # already transcribed with the episode
         elif info["has_audio"]:
             segments = transcribe(client, extract_audio(src, work), info["duration"], work, job.get("note"))
         else:
             segments = []
         log(f"{len(segments)} spoken lines")
-
-        pmode = job.get("process_mode") or "dub"
         dub = music = voices = new_music = None
         music_credit = ""
         has_subs = False
         if pmode == "dub":
-            dub = build_dub(segments, settings.get("voice") or "ur-PK-AsadNeural", info["duration"], work) \
-                if any(sg["ur"] for sg in segments) else None
+            style = settings.get("dub_style") or "characters"
+            if any(sg["ur"] or sg["en"] for sg in segments):
+                segments = adapt_script(client, segments, info["duration"], meta["title"], style, job.get("note"))
+            stems = None
+            if info["has_audio"] and any(sg["ur"] for sg in segments):
+                stems = separate_stems(src, work)          # (voices, music & effects)
+            if any(sg["ur"] for sg in segments):
+                dub = build_dub(segments, settings, info["duration"], work,
+                                vocals_wav=stems[0] if stems else None, style=style)
             has_subs = write_srt(segments, work / "subs.srt") if job.get("subtitles", True) else False
-            if dub and info["has_audio"] and (settings.get("bg_mode") or "music") == "music":
-                music = remove_voice(src, work)
+            if dub and stems and (settings.get("bg_mode") or "music") == "music":
+                music = stems[1]
+        elif pmode == "edit":
+            src, info, new_music, music_credit = make_cinematic_edit(src, info, settings, work)
+            context = (context + " This is a cinematic fan EDIT set to music (no dialogue). Title style: a short, punchy "
+                       "Roman Urdu / Hinglish meme line like Pakistani edit pages use (e.g. \"Futtt Lo Yaha Se 😂\", "
+                       "\"Bhai ne mood bana diya\"), then the character or movie names. Add #edit to the hashtags.").strip()
         elif pmode in ("music", "song"):
             tracks = settings.get("music") or []
             if pmode == "music" and not tracks:
@@ -1091,6 +1460,8 @@ def process(job, settings):
                               voices=voices, new_music=new_music)
 
         log("Writing captions")
+        if pmode == "edit":
+            settings = {**settings, "caption_language": settings.get("caption_language") or "en"}
         caps = make_captions(client, meta, segments, settings, job.get("note"), is_short, context,
                              dubbed=(pmode == "dub"), music_credit=music_credit, music_on_ig=(pmode != "song"))
 
@@ -1114,7 +1485,8 @@ def process(job, settings):
         api("finish", job["id"], json_body={
             "video_chunks": vchunks, "thumb_chunks": tchunks,
             "source_title": meta["title"], "source_uploader": meta["uploader"],
-            "duration": int(info["duration"]), "transcript": transcript, "is_short": is_short, "igvideo_chunks": igchunks, **caps,
+            "duration": int(info["duration"]), "transcript": transcript, "is_short": is_short, "igvideo_chunks": igchunks,
+            "warning": warning, **caps,
         })
         log(f"Job {job['id']}: ready for review. AI used: " + ", ".join(f"{k}: {v}" for k, v in USED.items()))
     finally:
