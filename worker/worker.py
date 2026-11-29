@@ -975,6 +975,47 @@ def _fmt_prosody(rate, pitch, vol):
     return f"{int(rate):+d}%", f"{int(pitch):+d}Hz", f"{int(max(-90, min(90, vol))):+d}%"
 
 
+ROMAN_FIX_PROMPT = """These Urdu dub lines are written in English letters (Roman Urdu) or English. Rewrite each one in
+URDU SCRIPT so an Urdu text-to-speech voice can read it. Keep the meaning and the casual tone. Keep only names,
+brands and attack names in English letters (e.g. "Steve Rogers", "Avengers"). Sounds: "Uh-oh" -> "اوہو", "Wow" -> "واہ".
+Return ONLY JSON: {{"lines": [{{"i": 1, "ur": "..."}}]}}
+
+Lines:
+{lines}"""
+
+
+def _is_roman(t):
+    """True when a line is (mostly) English letters: the Urdu voice can't read it."""
+    arabic = len(re.findall(r"[\u0600-\u06FF]", t or ""))
+    latin = len(re.findall(r"[A-Za-z]", t or ""))
+    return latin >= 3 and arabic < latin * 0.5
+
+
+def fix_roman_lines(client, segments):
+    """Convert Roman-Urdu / English lines to Urdu script before they are spoken (also fixes old saved scripts)."""
+    bad = [(k, sg) for k, sg in enumerate(segments) if sg.get("ur") and _is_roman(sg["ur"])]
+    if not bad or client is None:
+        return segments
+    rows = "\n".join(f"{n + 1} | {sg['ur']}" for n, (_, sg) in enumerate(bad))
+    try:
+        d = ai_json(client, ROMAN_FIX_PROMPT.format(lines=rows), "Urdu script fix")
+        items = d.get("lines", []) if isinstance(d, dict) else []
+        fixed = 0
+        for it in items:
+            try:
+                n = int(it.get("i")) - 1
+                ur = str(it.get("ur", "")).strip()
+            except Exception:
+                continue
+            if 0 <= n < len(bad) and ur and not _is_roman(ur):
+                bad[n][1]["ur"] = ur
+                fixed += 1
+        log(f"Converted {fixed} of {len(bad)} lines from English letters to Urdu script")
+    except Exception as e:
+        log(f"Couldn't convert lines written in English letters ({str(e)[:120]})")
+    return segments
+
+
 def clean_tts_text(t):
     """Make a line safe for the voice: drop symbols it can't say; '' if nothing speakable is left."""
     t = re.sub(r"[\*_#~`<>\[\]{}|^=+]", " ", str(t or ""))
@@ -1023,6 +1064,9 @@ async def _tts_all(segments, voices, duration, work):
             if alt:
                 tries.append((alt, rate, dp, vol))
             tries.append((voice, 0, 0, 0))
+            if _is_roman(text):     # still English letters: an Indian-English voice can read Roman Urdu acceptably
+                g = "f" if voice in ("ur-PK-UzmaNeural", "ur-IN-GulNeural") else "m"
+                tries.append(("en-IN-NeerjaNeural" if g == "f" else "en-IN-PrabhatNeural", rate, 0, vol))
             ok = False
             for v_, r_, p_, vol_ in tries:
                 try:
@@ -1880,6 +1924,7 @@ def process(job, settings):
                 stems = separate_stems(src, work)          # (voices, music & effects)
             if stems and style != "narrator":
                 segments = refine_speakers(segments, stems[0])
+            segments = fix_roman_lines(client, segments)
             if any(sg["ur"] for sg in segments):
                 dub = build_dub(segments, settings, info["duration"], work,
                                 vocals_wav=stems[0] if stems else None, style=style,
@@ -2040,6 +2085,48 @@ def main():
         shutil.rmtree(RUN_DIR, ignore_errors=True)
 
 
+def fetch_music(mf):
+    """Download the audio from a link (YouTube, SoundCloud, direct MP3) into your music library."""
+    work = Path(tempfile.mkdtemp(prefix="music_", dir=RUN_DIR))
+    try:
+        url = mf["url"]
+        title = "Track"
+        if re.search(r"\.(mp3|m4a|wav|ogg|flac|aac)(\?|$)", url, re.I):
+            r = requests.get(url, timeout=180, headers={"User-Agent": "Mozilla/5.0"})
+            r.raise_for_status()
+            src = work / ("in" + Path(url.split("?")[0]).suffix)
+            src.write_bytes(r.content)
+            title = Path(url.split("?")[0]).stem.replace("_", " ").replace("-", " ")[:120]
+        else:
+            import yt_dlp
+            opts = {"outtmpl": str(work / "in.%(ext)s"), "format": "bestaudio/best", "noplaylist": True,
+                    "quiet": True, "no_warnings": True, "retries": 3}
+            cookies = os.environ.get("YTDLP_COOKIES", "").strip()
+            if cookies:
+                (work / "cookies.txt").write_text(cookies + "\n")
+                opts["cookiefile"] = str(work / "cookies.txt")
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            title = (info.get("title") or "Track")[:120]
+            files = [f for f in work.glob("in.*") if f.suffix not in (".part", ".ytdl")]
+            if not files:
+                raise RuntimeError("nothing was downloaded")
+            src = files[0]
+        out = work / "track.mp3"
+        run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-t", "600", "-ac", "2", "-ar", "44100",
+             "-b:a", "192k", str(out)])
+        api("music_done", params={"fid": mf["id"], "title": title}, data=out.read_bytes())
+        log(f"Music added to your library: {title}")
+    except Exception as e:
+        log(f"Music download failed: {e}")
+        try:
+            api("music_done", params={"fid": mf["id"], "error": friendly_error(e)[:250]})
+        except Exception:
+            pass
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def _loop(args, started):
     done = 0
     idle_since = None
@@ -2051,6 +2138,10 @@ def _loop(args, started):
             log("Time limit for this run reached; the dashboard will start the worker again for the rest")
             return
         res = api("next")
+        if res.get("music_fetch"):
+            fetch_music(res["music_fetch"])
+            idle_since = None
+            continue
         job = res.get("job")
         if not job:
             if args.once:
