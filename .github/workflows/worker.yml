@@ -37,6 +37,9 @@ jobs:
           pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install demucs
           pip install coqui-tts || echo "Voice matching could not be installed; normal Urdu voices will be used"
+          if [ -n "$HF_TOKEN" ]; then pip install pyannote.audio || echo "Speaker detection could not be installed; AI speaker guesses will be used"; fi
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
       - name: Cache AI voice models
         uses: actions/cache@v4
@@ -54,6 +57,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
         run: python worker/worker.py --once
