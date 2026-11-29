@@ -60,6 +60,7 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.8-flash"
 FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip() or "gemini-3.5-flash-lite"
 MAX_JOBS = int(os.environ.get("MAX_JOBS", "60"))
 MAX_RUN_MINUTES = int(os.environ.get("MAX_RUN_MINUTES", "300"))   # GitHub stops jobs at 330 min
+IDLE_MINUTES = float(os.environ.get("IDLE_MINUTES", "4"))          # stay ready this long for new videos before stopping
 CLIP_MIN, CLIP_TARGET, CLIP_MAX = 30, 50, 62                         # clip length in seconds (default)
 CLIP_LENGTHS = {"short": (15, 25, 32), "medium": (30, 45, 62), "long": (60, 75, 92), "auto": (30, 50, 62)}
 CHUNK_BYTES = 8 * 1024 * 1024
@@ -1261,7 +1262,7 @@ def separate_stems(src, work):
     run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "2", "-ar", "44100", str(orig)])
     log("Removing the original voice (keeps music and effects)")
     r = subprocess.run([sys.executable, "-m", "demucs", "-n", "htdemucs", "--two-stems", "vocals",
-                        "-o", str(work / "sep"), "-j", "2", str(orig)], capture_output=True, text=True)
+                        "-o", str(work / "sep"), "-j", str(max(2, os.cpu_count() or 2)), str(orig)], capture_output=True, text=True)
     base = work / "sep" / "htdemucs" / "orig"
     if r.returncode != 0 or not (base / "no_vocals.wav").exists() or not (base / "vocals.wav").exists():
         log("Voice/music separation failed:", (r.stderr or "")[-500:])
@@ -1283,7 +1284,8 @@ def write_srt(segments, path):
 
 
 # Encoder settings: (x264 preset, CRF). Lower CRF = better quality; 17 is visually lossless for most videos.
-QUALITY = {"high": ("slow", 17), "balanced": ("medium", 19), "fast": ("veryfast", 21)}
+# "medium" gives the same visible quality as "slow" for phone videos at about half the time
+QUALITY = {"high": ("medium", 17), "balanced": ("fast", 19), "fast": ("veryfast", 21)}
 
 
 def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vertical=False,
@@ -2040,6 +2042,10 @@ def main():
 
 def _loop(args, started):
     done = 0
+    idle_since = None
+    slot = int(os.environ.get("WORKER_SLOT", "1") or 1)
+    if slot > 1:
+        time.sleep(8 * (slot - 1))       # parallel workers start a few seconds apart
     while True:
         if args.once and (time.time() - started) / 60 > MAX_RUN_MINUTES:
             log("Time limit for this run reached; the dashboard will start the worker again for the rest")
@@ -2048,10 +2054,16 @@ def _loop(args, started):
         job = res.get("job")
         if not job:
             if args.once:
-                log("Queue empty, exiting")
-                return
+                # stay ready a few minutes: a video added now starts at once, without setting up again
+                idle_since = idle_since or time.time()
+                if (time.time() - idle_since) / 60 >= IDLE_MINUTES:
+                    log("Queue empty, exiting")
+                    return
+                time.sleep(20)
+                continue
             time.sleep(60)
             continue
+        idle_since = None
         try:
             process(job, res.get("settings") or {})
         except Exception as e:
