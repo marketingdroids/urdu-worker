@@ -526,15 +526,92 @@ def transcribe(client, audio_path, duration, work, note):
     return segments
 
 
+GENERIC_TITLE = re.compile(r"^(whatsapp|wa\d|vid[-_ ]|img[-_ ]|video[-_ ]?\d|pxl[-_]|mov[-_]|screen ?record|snaptik|ssstik|"
+                           r"\d{6,}|[0-9a-f]{12,}|untitled|new video|download|reel|clip)", re.I)
+
+
+def is_generic_title(title):
+    """Phone / app file names ("WhatsApp Video 2026-11-29 at ...", "VID_2026...") say nothing about the video."""
+    t = re.sub(r"\.(mp4|mov|mkv|webm|avi)$", "", (title or "").strip(), flags=re.I)
+    return not t or bool(GENERIC_TITLE.match(t)) or len(re.sub(r"[\W\d_]+", "", t)) < 4
+
+
+def describe_video(client, src, duration, work):
+    """Let the AI LOOK at the video (6 frames) so captions are about what is actually in it."""
+    frames = []
+    for k in range(6):
+        t = duration * (k + 0.5) / 6
+        out = work / f"look{k}.jpg"
+        try:
+            run(["ffmpeg", "-y", "-v", "error", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "1",
+                 "-vf", "scale=512:-2", "-q:v", "4", str(out)])
+            frames.append(out.read_bytes())
+        except Exception:
+            pass
+    if not frames:
+        return ""
+    prompt = ("These are frames from a short video, in order. Describe it for a social media writer. "
+              "Return ONLY JSON: {\"what\": \"1-2 sentences: what happens\", \"who\": \"characters or people, with names "
+              "if they are famous (anime, film, cartoon, sport, celebrity); otherwise describe them\", \"from\": \"the "
+              "anime / film / show / game it is from, or 'unknown'\", \"mood\": \"funny / epic / sad / romantic / scary / ...\"}")
+    try:
+        from google.genai import types
+        parts = [types.Part.from_bytes(data=b, mime_type="image/jpeg") for b in frames] + [prompt]
+        d = gemini_json(client, parts, "video look")
+        _note("Gemini", "video look")
+    except Exception as e:
+        d = None
+        key = os.environ.get("GROQ_API_KEY", "").strip()
+        if key:                                     # backup: a Groq vision model
+            try:
+                import base64
+                content = [{"type": "text", "text": prompt}] + [
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(b).decode()}}
+                    for b in frames[:5]]
+                r = requests.post("https://api.groq.com/openai/v1/chat/completions", timeout=90,
+                                  headers={"Authorization": f"Bearer {key}"},
+                                  json={"model": "meta-llama/llama-4-scout-17b-16e-instruct", "temperature": 0.3,
+                                        "messages": [{"role": "user", "content": content}],
+                                        "response_format": {"type": "json_object"}})
+                if r.status_code == 200:
+                    d = _parse_json(r.json()["choices"][0]["message"]["content"])
+                    _note("Groq", "video look")
+            except Exception:
+                d = None
+        if d is None:
+            log(f"Couldn't look at the video frames ({str(e)[:120]}); captions use the title and speech only")
+            return ""
+    if not isinstance(d, dict):
+        return ""
+    bits = [f"What happens: {d.get('what', '')}", f"Who: {d.get('who', '')}"]
+    if str(d.get("from", "")).strip().lower() not in ("", "unknown", "none"):
+        bits.append(f"From: {d['from']}")
+    if d.get("mood"):
+        bits.append(f"Mood: {d['mood']}")
+    desc = " | ".join(b for b in bits if not b.endswith(": "))
+    log(f"Video look: {desc[:200]}")
+    return desc
+
+
+def _title_ok(title):
+    core = re.sub(r"#\w+", "", title or "").strip(" -|:")
+    return len(core) >= 12 and len(core.split()) >= 3
+
+
 def make_captions(client, meta, segments, settings, note, is_short=False, context="", dubbed=True, music_credit="",
                   music_on_ig=True):
-    transcript = " ".join(s["en"] for s in segments)[:6000] or "(no speech, use the title)"
+    transcript = " ".join(s["en"] for s in segments)[:6000] or "(no speech: write from what is seen in the video)"
     extra = f"\nThe page owner asked for this change: {note}\n" if note else ""
+    if meta.get("look"):
+        extra += f"\nWHAT IS IN THE VIDEO (from looking at it; base the title and captions on this): {meta['look']}\n"
+    title_in = meta["title"]
+    if is_generic_title(title_in):
+        title_in = "(unknown: the file name says nothing. Ignore it completely; never mention WhatsApp, file names or dates)"
     if context:
         extra += f"\n{context}\n"
     lang = settings.get("caption_language") or "en"
     data = ai_json(client, CAPTIONS_PROMPT.format(
-        title=meta["title"], uploader=meta["uploader"] or "unknown", transcript=transcript, extra=extra,
+        title=title_in, uploader=meta["uploader"] or "unknown", transcript=transcript, extra=extra,
         lang=CAPTION_LANG.get(lang, CAPTION_LANG["en"]),
         fmt="YouTube Short / vertical Reel (under 3 minutes)" if is_short else "regular YouTube video",
         short_rules=("This is a YouTube Short: keep the title short and punchy (under 60 characters) and include "
@@ -556,7 +633,20 @@ def make_captions(client, meta, segments, settings, note, is_short=False, contex
     yt_desc = str(data.get("yt_description", "")).strip()
     ig = str(data.get("ig_caption", "")).strip()
 
-    title = str(data.get("yt_title", "")).strip() or meta["title"]
+    title = str(data.get("yt_title", "")).strip()
+    if not _title_ok(title):                      # one word / only hashtags: ask once more for a proper title
+        try:
+            again = ai_json(client, "Write ONE YouTube title (3-9 words, under 60 characters, no hashtags) for this video. "
+                                    f"Video: {meta.get('look') or title_in}. Spoken: {transcript[:500]}. {context[:400]} "
+                                    'Return ONLY JSON: {"yt_title": "..."}', "title")
+            t2 = str((again or {}).get("yt_title", "")).strip() if isinstance(again, dict) else ""
+            if _title_ok(t2):
+                title = t2
+        except Exception:
+            pass
+    if not _title_ok(title):
+        first = re.sub(r"#\w+", "", ig.split("\n")[0] if ig else "").strip()
+        title = first[:70] if len(first) >= 12 else (title if title.strip() else meta["title"])
     if is_short:
         if "#shorts" not in title.lower() and len(title) <= 91:
             title = f"{title} #Shorts"
@@ -596,14 +686,17 @@ YouTuber would actually SAY.
 
 Video: {title}
 {extra}
+Story notes (who is who, tone, terms; follow them):
+{notes}
+
 Style rules:
-- Everyday spoken Urdu (bol-chaal), the way people talk in Karachi/Lahore. NEVER bookish, formal or news-style Urdu
-  (avoid words like "nihayat", "lihaza", "bilkul durust", "is amr", "mohtaram").
-- Use the English words Pakistanis normally mix in (power, level, fight, plan, sorry, okay, please, seriously, boss).
-- "tum"/"tu" between friends, rivals and enemies; "aap" only for real respect.
+{style_rules}
 - Keep the meaning, attitude, emotion and jokes. Adapt jokes and idioms to Pakistani equivalents. Insults stay clean but punchy.
 - Keep character names, attack names and catchphrases as they are (e.g. "Kamehameha!", "Final Flash").
 - Short shouts stay short ("Kya?!", "Nahin!", "Ruko!", "Chalo!").
+- Urdu verbs and adjectives follow gender: a woman says "main gayi / thak gayi hoon", a man "main gaya". Match the
+  speaker's gender AND the gender of who they talk about or to. Use the genders in the story notes.
+- Every line must sound like it was first written in Urdu. If a native Pakistani wouldn't say it that way, rewrite it.
 - LENGTH IS CRITICAL: each line has a time limit; never go over its "max" characters. Shorter is better than longer.
 - Write in Urdu script.
 
@@ -624,8 +717,11 @@ This must feel like YOUR content, not a translation of the dialogue.
 
 Video: {title}
 {extra}
+Story notes: {notes}
+
 Rules:
-- Everyday spoken Urdu, warm and engaging, never bookish or formal. Normal English words are fine.
+{style_rules}
+- Warm and engaging, never bookish or formal. Normal English words are fine.
 - Third person ("Goku ab apni poori power laga deta hai"), present tense, short sentences.
 - One narration line per input line, written for that moment. LENGTH IS CRITICAL: never go over its "max" characters.
 - Leave "ur" EMPTY ("") for 1-3 iconic moments where viewers should hear the original line (a famous shout, attack name or punchline).
@@ -638,12 +734,118 @@ Lines (i | seconds | max characters | what is said in the original):
 {lines}"""
 
 
-def adapt_script(client, segments, duration, title, style, note):
+URDU_STYLES = {
+    "casual": """- Everyday spoken Urdu (bol-chaal), the way people talk in Karachi/Lahore. NEVER bookish, formal or news-style Urdu
+  (avoid words like "nihayat", "lihaza", "bilkul durust", "is amr", "mohtaram").
+- Use the English words Pakistanis normally mix in (power, level, fight, plan, sorry, okay, please, seriously, boss).
+- "tum"/"tu" between friends, rivals and enemies; "aap" only for real respect.""",
+    "drama": """- Clean, natural standard Urdu like Pakistani TV dramas and the classic Urdu-dubbed cartoons on Pakistani TV:
+  correct and expressive, but still SPOKEN, never newspaper or bookish. Only a few English words.
+- "aap" for elders and respect, "tum" between friends and rivals.""",
+    "mixed": """- Urdu mixed with a lot of everyday English, the way young Pakistanis talk online ("Bro ye literally impossible hai",
+  "Scene hi khatam ho gaya"). Keep the sentence grammar Urdu.
+- "tum"/"tu" mostly; "aap" only for real respect.""",
+}
+
+NOTES_PROMPT = """Read this video's dialogue and prepare STORY NOTES for an Urdu dubbing writer.
+Video: {title}
+{look}
+Return ONLY JSON:
+{{"summary": "2-3 sentences: what happens",
+  "genre_tone": "e.g. anime action, comedy, drama, documentary; the mood",
+  "characters": [{{"name": "...", "gender": "male/female/child", "speaks_like": "e.g. arrogant villain, calm teacher, hyper kid"}}],
+  "relationships": "who are friends / enemies / family, so the writer picks tum / aap / tu correctly",
+  "terms": [{{"en": "a name, attack, place or special word", "ur": "how to say it in the Urdu dub (often unchanged)"}}]}}
+
+Dialogue (English, with times):
+{dialogue}"""
+
+REVIEW_PROMPT = """You are the senior editor of a Pakistani dubbing studio. Below is an Urdu dub script draft.
+Fix every line that sounds translated, unnatural, too formal (for the chosen style), has the wrong gender
+(verbs/adjectives must match the speaker's gender and the gender of who they talk about), uses the wrong tum/aap/tu,
+loses the joke or the emotion, or is longer than its max characters. Keep lines that are already good EXACTLY as they are.
+Keep names and terms consistent with the story notes.
+
+Style:
+{style_rules}
+
+Story notes: {notes}
+
+Return ONLY JSON: {{"lines": [{{"i": 1, "ur": "..."}}]}} with ONLY the lines you changed (an empty list if all are good).
+
+Script (i | speaker | gender | max characters | English | Urdu draft):
+{lines}"""
+
+
+def story_notes(client, segments, title, look=""):
+    """One look at the whole dialogue first: plot, characters with genders, relationships, terms."""
+    dialogue = "\n".join(f"[{sg['start']:.0f}s] {sg.get('en') or sg.get('ur')}" for sg in segments)[:12000]
+    try:
+        d = ai_json(client, NOTES_PROMPT.format(title=title, look=f"What is seen: {look}" if look else "",
+                                                dialogue=dialogue), "story notes")
+    except Exception as e:
+        log(f"Story notes skipped ({str(e)[:120]})")
+        return ""
+    if not isinstance(d, dict):
+        return ""
+    parts = [f"Summary: {d.get('summary', '')}", f"Genre/tone: {d.get('genre_tone', '')}"]
+    chars = d.get("characters") or []
+    if isinstance(chars, list) and chars:
+        parts.append("Characters: " + "; ".join(
+            f"{c.get('name', '?')} ({c.get('gender', '?')}, {c.get('speaks_like', '')})" for c in chars if isinstance(c, dict)))
+    if d.get("relationships"):
+        parts.append(f"Relationships: {d['relationships']}")
+    terms = d.get("terms") or []
+    if isinstance(terms, list) and terms:
+        parts.append("Terms: " + "; ".join(f"{t.get('en')} = {t.get('ur')}" for t in terms if isinstance(t, dict)))
+    notes = "\n".join(parts)
+    log("Story notes: " + notes[:200].replace("\n", " | "))
+    return notes
+
+
+def review_script(client, segments, duration, notes, style_rules):
+    """Second pass by an 'editor': fix literal, unnatural or wrong-gender lines."""
+    changed = 0
+    for k in range(0, len(segments), 60):
+        batch = segments[k:k + 60]
+        rows = []
+        for n, sg in enumerate(batch):
+            if not sg.get("ur"):
+                continue
+            nxt = segments[k + n + 1]["start"] if k + n + 1 < len(segments) else duration
+            mx = max(6, int(max(0.6, min(nxt, sg["end"] + 1.2) - sg["start"]) * CHARS_PER_SEC))
+            g = {"m": "man", "f": "woman", "c": "child"}.get(sg.get("g"), "?")
+            rows.append(f"{n + 1} | {sg.get('spk', '?')} | {g} | max {mx} | {sg.get('en', '')} | {sg['ur']}")
+        if not rows:
+            continue
+        try:
+            d = ai_json(client, REVIEW_PROMPT.format(style_rules=style_rules, notes=notes or "(none)", lines="\n".join(rows)),
+                        "script review")
+        except Exception as e:
+            log(f"Script review skipped ({str(e)[:120]})")
+            continue
+        items = d.get("lines", []) if isinstance(d, dict) else (d if isinstance(d, list) else [])
+        for it in items:
+            try:
+                i = int(it.get("i")) - 1
+                ur = str(it.get("ur", "")).strip()
+            except Exception:
+                continue
+            if 0 <= i < len(batch) and ur and batch[i].get("ur") and ur != batch[i]["ur"]:
+                batch[i]["ur"] = ur
+                changed += 1
+    log(f"Script review: {changed} lines improved")
+    return segments
+
+
+def adapt_script(client, segments, duration, title, style, note, settings=None, look=""):
     """Rewrite the Urdu lines as a natural, time-fitted dub script and tag speaker / gender / emotion."""
     if not segments:
         return segments
     extra = f"The page owner asked: {note}" if note else ""
     prompt_t = DUB_PROMPT_NARRATOR if style == "narrator" else DUB_PROMPT_CHARACTERS
+    style_rules = URDU_STYLES.get((settings or {}).get("urdu_style") or "casual", URDU_STYLES["casual"])
+    notes = story_notes(client, segments, title, look)
     for k in range(0, len(segments), 50):
         batch = segments[k:k + 50]
         rows = []
@@ -653,7 +855,8 @@ def adapt_script(client, segments, duration, title, style, note):
             sg["_max"] = max(6, int(slot * CHARS_PER_SEC))
             rows.append(f"{n + 1} | {slot:.1f}s | max {sg['_max']} | {sg['en'] or sg['ur']}")
         try:
-            data = ai_json(client, prompt_t.format(title=title, extra=extra, lines="\n".join(rows)), "dub script")
+            data = ai_json(client, prompt_t.format(title=title, extra=extra, lines="\n".join(rows),
+                                                   notes=notes or "(none)", style_rules=style_rules), "dub script")
         except Exception as e:
             log(f"Dub script rewrite failed ({str(e)[:150]}), using the plain translation")
             continue
@@ -677,6 +880,8 @@ def adapt_script(client, segments, duration, title, style, note):
             sg["emo"] = str(it.get("emo") or "neutral").strip().lower()
     for sg in segments:
         sg.pop("_max", None)
+    if style != "narrator" and any(sg.get("ur") for sg in segments):
+        segments = review_script(client, segments, duration, notes, style_rules)
     return segments
 
 
@@ -1467,8 +1672,9 @@ def process(job, settings):
 
         # YouTube Shorts rule: Shorts over 1 minute with ANY copyright claim are blocked worldwide.
         # The original music stays in "Urdu dub" and "As it is", so keep those Shorts under 60 seconds.
-        will_be_short = info["duration"] <= 180 and (info["height"] >= info["width"] or kind == "clip"
-                                                    or (settings.get("shorts_mode") or "vertical") == "vertical")
+        shape = job.get("shape") or "auto"
+        will_be_short = info["duration"] <= 180 and (info["height"] >= info["width"] or kind == "clip" or shape == "vertical"
+                                                    or (shape == "auto" and (settings.get("shorts_mode") or "vertical") == "vertical"))
         if (settings.get("shorts_limit_60", True) and pmode in ("dub", "asis") and will_be_short
                 and info["duration"] > 59.5):
             log(f"Trimming to 59 seconds (YouTube Shorts music rule; the original was {info['duration']:.0f}s)")
@@ -1500,7 +1706,7 @@ def process(job, settings):
         if pmode == "dub":
             style = settings.get("dub_style") or "characters"
             if any(sg["ur"] or sg["en"] for sg in segments) and not (use_ck and ck.get("stage") == "script"):
-                segments = adapt_script(client, segments, info["duration"], meta["title"], style, job.get("note"))
+                segments = adapt_script(client, segments, info["duration"], meta["title"], style, job.get("note"), settings)
                 save_checkpoint(job["id"], "script", segments, info["duration"])
             stems = None
             if info["has_audio"] and any(sg["ur"] for sg in segments):
@@ -1517,7 +1723,7 @@ def process(job, settings):
             src, info, new_music, music_credit = make_cinematic_edit(src, info, settings, work)
             context = (context + " This is a cinematic fan EDIT set to music (no dialogue). Title style: a short, punchy "
                        "Roman Urdu / Hinglish meme line like Pakistani edit pages use (e.g. \"Futtt Lo Yaha Se 😂\", "
-                       "\"Bhai ne mood bana diya\"), then the character or movie names. Add #edit to the hashtags.").strip()
+                       "\"Bhai ne mood bana diya\"), then the character or movie names. Never a single word. Add #edit to the hashtags.").strip()
         elif pmode in ("music", "song"):
             tracks = settings.get("music") or []
             if pmode == "music" and not tracks:
@@ -1558,7 +1764,9 @@ def process(job, settings):
         short_len = 0 < info["duration"] <= 180
         tall = info["height"] >= info["width"] > 0
         # Clips from an episode are always made vertical: they exist to be Shorts / Reels
-        want_vertical = kind == "clip" or (settings.get("shorts_mode") or "vertical") == "vertical"
+        # Video shape: "keep" = leave the original shape (landscape stays a normal video), "vertical" = always a Short
+        shape = job.get("shape") or "auto"
+        want_vertical = kind == "clip" or shape == "vertical" or (shape == "auto" and (settings.get("shorts_mode") or "vertical") == "vertical")
         make_vertical = short_len and not tall and want_vertical
         is_short = short_len and (tall or make_vertical)
 
@@ -1569,6 +1777,10 @@ def process(job, settings):
         log("Writing captions")
         if pmode == "edit":
             settings = {**settings, "caption_language": settings.get("caption_language") or "en"}
+        # Let the AI look at the video when the words alone don't say what it is about
+        spoken_words = sum(len((sg.get("en") or "").split()) for sg in segments)
+        if pmode in ("edit", "music", "song", "asis") or spoken_words < 40 or is_generic_title(meta["title"]):
+            meta = {**meta, "look": describe_video(client, src, info["duration"], work)}
         caps = make_captions(client, meta, segments, settings, job.get("note"), is_short, context,
                              dubbed=(pmode == "dub"), music_credit=music_credit, music_on_ig=(pmode != "song"))
 
