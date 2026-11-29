@@ -60,7 +60,8 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "").strip() or "gemini-3.8-flash"
 FALLBACK_MODEL = os.environ.get("GEMINI_FALLBACK_MODEL", "").strip() or "gemini-3.5-flash-lite"
 MAX_JOBS = int(os.environ.get("MAX_JOBS", "60"))
 MAX_RUN_MINUTES = int(os.environ.get("MAX_RUN_MINUTES", "300"))   # GitHub stops jobs at 330 min
-CLIP_MIN, CLIP_TARGET, CLIP_MAX = 30, 50, 62                         # clip length in seconds
+CLIP_MIN, CLIP_TARGET, CLIP_MAX = 30, 50, 62                         # clip length in seconds (default)
+CLIP_LENGTHS = {"short": (15, 25, 32), "medium": (30, 45, 62), "long": (60, 75, 92), "auto": (30, 50, 62)}
 CHUNK_BYTES = 8 * 1024 * 1024
 AUDIO_PIECE_SECONDS = 600          # long videos are transcribed in 10-minute pieces
 SR = 24000                         # sample rate of the dub track
@@ -156,6 +157,31 @@ def download(url, work):
     files = [p for p in work.glob("source.*") if p.suffix not in (".part", ".ytdl")]
     if not files:
         raise RuntimeError("Download finished but no video file was found.")
+    # YouTube sometimes only hands a blocked server a 360p copy. Try other YouTube apps for a sharper one.
+    got_h = int(info.get("height") or 0)
+    if got_h and got_h < 720 and re.search(r"youtu\.?be", url):
+        for clients in (["tv", "web_safari"], ["mweb"], ["android_vr", "ios"]):
+            try:
+                alt = work / "alt"
+                alt.mkdir(exist_ok=True)
+                o2 = {**opts, "outtmpl": str(alt / "source.%(ext)s"),
+                      "extractor_args": {"youtube": {"player_client": clients}}}
+                with yt_dlp.YoutubeDL(o2) as ydl:
+                    i2 = ydl.extract_info(url, download=True)
+                f2 = [p for p in alt.glob("source.*") if p.suffix not in (".part", ".ytdl")]
+                if f2 and int(i2.get("height") or 0) > got_h:
+                    log(f"Got a sharper copy: {i2.get('height')}p instead of {got_h}p ({'/'.join(clients)})")
+                    for f in files:
+                        f.unlink(missing_ok=True)
+                    files, info, got_h = [f2[0].rename(work / f2[0].name)], i2, int(i2.get("height") or 0)
+                    if got_h >= 720:
+                        break
+                shutil.rmtree(alt, ignore_errors=True)
+            except Exception as e:
+                log(f"Sharper copy attempt failed ({'/'.join(clients)}): {str(e)[:120]}")
+                shutil.rmtree(work / "alt", ignore_errors=True)
+    if got_h:
+        log(f"Downloaded at {got_h}p")
     return files[0], {
         "title": info.get("title") or "",
         "uploader": info.get("uploader") or info.get("channel") or info.get("uploader_id") or "",
@@ -375,7 +401,11 @@ Rules:
   "yt_title": "YouTube title, max {title_max} characters, no emoji at the start",
   "yt_description": "YouTube description: first line is a keyword-rich summary, then 1-2 short paragraphs, then 3-5 hashtags on the last line",
   "yt_tags": ["12-18 search tags: specific topic keywords first, then broader ones, plus Urdu-related ones like 'urdu', 'in urdu'"],
-  "ig_caption": "Instagram Reel caption: a short hook line, 1-3 short lines, a simple call to action, then 8-12 hashtags"
+  "ig_caption": "Instagram Reel caption: a short hook line, 1-3 short lines, a simple call to action, then 8-12 hashtags",
+  "score": "virality score 0-99: how likely this short is to perform (hook strength, pacing, emotion, clarity, trend fit). Be honest; most videos are 40-75",
+  "tip": "one short, specific suggestion to make it perform better",
+  "keywords": ["up to 8 important words from the speech to highlight in the captions (names, numbers, strong words)"],
+  "hook": "text shown on screen in the first 3 seconds to stop people scrolling: max 7 words, Roman Urdu (Latin letters) or simple English, curiosity or surprise, no hashtags, no emojis"
 }}"""
 
 CAPTION_LANG = {
@@ -674,6 +704,11 @@ def make_captions(client, meta, segments, settings, note, is_short=False, contex
         "yt_description": yt_desc,
         "yt_tags": ", ".join(str(t).strip().lstrip("#") for t in tags if str(t).strip()),
         "ig_caption": ig[:2200],
+        "hook": re.sub(r"[#@]\w+", "", str(data.get("hook", ""))).strip()[:60],
+        "keywords": [str(k).strip() for k in (data.get("keywords") or []) if str(k).strip()][:10]
+                    if isinstance(data.get("keywords"), list) else [],
+        "virality": max(0, min(99, int(float(data.get("score") or 0)))) if str(data.get("score") or "").replace(".", "", 1).isdigit() else None,
+        "virality_tip": str(data.get("tip") or "").strip()[:300],
     }
 
 
@@ -1171,7 +1206,7 @@ QUALITY = {"high": ("slow", 17), "balanced": ("medium", 19), "fast": ("veryfast"
 
 
 def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vertical=False,
-           voices=None, new_music=None):
+           voices=None, new_music=None, subs_file="subs.srt", progress=False):
     w, h = info["width"] or 1280, info["height"] or 720
     inputs = ["-i", str(src)]
     idx = 1
@@ -1203,7 +1238,7 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vert
         # 1080x1920: blurred, zoomed copy fills the background, the full video sits in the middle
         fc.append("[0:v]split=2[vbg][vfg]")
         fc.append("[vbg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-                  "boxblur=20:2,eq=brightness=-0.08[vbg2]")
+                  "gblur=sigma=40,eq=brightness=-0.06:saturation=1.15[vbg2]")
         sharpen = ",unsharp=5:5:0.5:5:5:0.0" if w < 1000 else ""     # gently sharpen upscaled low-res video
         fc.append(f"[vfg]scale=1080:-2:flags=lanczos{sharpen}[vfg2]")
         fc.append("[vbg2][vfg2]overlay=(W-w)/2:(H-h)/2,setsar=1[vv]")
@@ -1229,8 +1264,14 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vert
         align = 6 if settings.get("subtitle_position") == "top" else 2  # SSA numbering: 6 = top centre
         style = (f"FontName=DejaVu Sans,Fontsize={size},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
                  f"BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=0,MarginV=28,Alignment={align}")
-        fc.append(f"{v}subtitles=subs.srt:force_style='{style}'[vs]")
+        if subs_file.endswith(".ass"):          # reel captions carry their own styling
+            fc.append(f"{v}subtitles={subs_file}[vs]")
+        else:
+            fc.append(f"{v}subtitles=subs.srt:force_style='{style}'[vs]")
         v = "[vs]"
+    if progress and info["duration"] > 3:      # thin progress bar along the bottom
+        fc.append(f"{v}drawbox=x=0:y=ih-10:w='iw*t/{info['duration']:.3f}':h=10:color=0x7C5CFF@0.95:t=fill[vp]")
+        v = "[vp]"
     if logo_idx is not None:
         lw = max(24, int(w * float(settings.get("logo_size_pct") or 12) / 100)) // 2 * 2
         op = min(1.0, max(0.1, float(settings.get("logo_opacity") or 0.9)))
@@ -1381,9 +1422,11 @@ def snap_clip(segments, i, j, duration):
     return start, end
 
 
-def pick_clips_ai(client, segments, duration, note=""):
+def pick_clips_ai(client, segments, duration, note="", focus=""):
     lines = "\n".join(f"{n} [{sg['start']:.1f}-{sg['end']:.1f}] {sg['en']}" for n, sg in enumerate(segments))
     prompt = PICK_PROMPT.format(duration=duration, cmin=CLIP_MIN, cmax=CLIP_MAX, lines=lines[:180000])
+    if focus:
+        prompt += f"\n\nONLY pick moments about this (the page owner asked): {focus}"
     if note:
         prompt += f"\n\nThe page owner asked: {note}"
     data = ai_json(client, prompt, "clip picking")
@@ -1442,7 +1485,10 @@ def process_episode(job, settings):
         log(f"{len(segments)} spoken lines in the episode")
 
         mode = job.get("clip_mode") or "ai"
-        clips = pick_clips_ai(client, segments, info["duration"], job.get("note")) if (mode == "ai" and segments) else []
+        global CLIP_MIN, CLIP_TARGET, CLIP_MAX
+        CLIP_MIN, CLIP_TARGET, CLIP_MAX = CLIP_LENGTHS.get(job.get("clip_len") or "auto", CLIP_LENGTHS["auto"])
+        clips = pick_clips_ai(client, segments, info["duration"], job.get("note"), job.get("clip_focus") or "") \
+            if (mode == "ai" and segments) else []
         if mode == "ai" and not clips:
             log("AI found no clips, falling back to parts in order")
             mode = "parts"
@@ -1604,6 +1650,29 @@ def inspect_and_clean(src, info, settings, work):
         return src, info, "", False
 
 
+def remove_pauses(src, info, work, min_pause=0.7):
+    """Cut out long silent pauses (Opus-style speech cleanup). Keeps a short natural gap."""
+    if not info.get("has_audio") or info["duration"] < 5:
+        return None
+    r = subprocess.run(["ffmpeg", "-v", "info", "-i", str(src), "-af", f"silencedetect=noise=-38dB:d={min_pause}",
+                        "-f", "null", "-"], capture_output=True, text=True)
+    starts = [float(x) for x in re.findall(r"silence_start: ([\d.]+)", r.stderr)]
+    ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", r.stderr)]
+    cuts = []
+    for a, b in zip(starts, ends):
+        if a < 0.3 or b > info["duration"] - 0.3:
+            continue                                  # leave the very start and end alone
+        if b - a >= min_pause:
+            cuts.append((a + 0.2, b - 0.2))
+    if sum(b - a for a, b in cuts) < 1.0:
+        return None
+    import scene_tools as ST
+    out = ST.apply_cleanup(src, info, {"cut": cuts}, work / "nopauses.mkv")
+    if out:
+        log(f"Removed {len(cuts)} pauses ({sum(b - a for a, b in cuts):.1f}s)")
+    return out
+
+
 def make_cinematic_edit(src, info, settings, work):
     """Beat-synced edit: best moments cut on the music's beats, punch-in zooms, flashes, cinematic colour."""
     import scene_tools as ST
@@ -1669,6 +1738,11 @@ def process(job, settings):
         # Someone else's logo? Reaction cam / talking person? (OpenCV + PySceneDetect)
         warning, changed = "", False
         src, info, warning, changed = inspect_and_clean(src, info, settings, work)
+        if 0 < min(info["width"], info["height"]) < 600:
+            low = (f"Low quality source ({min(info['width'], info['height'])}p): YouTube only gave the worker a small copy, "
+                   f"so the result will look soft. For full quality, download the video yourself and upload the file on Add videos.")
+            warning = (warning + " " + low).strip() if warning else low
+            log(low)
 
         # YouTube Shorts rule: Shorts over 1 minute with ANY copyright claim are blocked worldwide.
         # The original music stays in "Urdu dub" and "As it is", so keep those Shorts under 60 seconds.
@@ -1682,6 +1756,12 @@ def process(job, settings):
             run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-t", "59", "-map", "0:v:0", "-map", "0:a:0?",
                  "-c:v", "libx264", "-preset", "ultrafast", "-crf", "8", "-c:a", "pcm_s16le", str(cut)])
             src, info, changed = cut, probe(cut), True
+
+        # Opus-style speech cleanup: cut long silent pauses (same result every try, so "Continue" still matches)
+        if settings.get("remove_pauses") and pmode in ("dub", "asis", "music"):
+            np_ = remove_pauses(src, info, work)
+            if np_:
+                src, info, changed = np_, probe(np_), True
 
         # "Continue": reuse the transcript / dub script saved by the last try, so no AI work is repeated
         ck = job.get("checkpoint") or {}
@@ -1770,10 +1850,6 @@ def process(job, settings):
         make_vertical = short_len and not tall and want_vertical
         is_short = short_len and (tall or make_vertical)
 
-        log("Rendering video" + (" (converting to vertical for Shorts)" if make_vertical else ""))
-        final, thumb = render(src, info, dub, has_subs, logo, settings, work, music, make_vertical,
-                              voices=voices, new_music=new_music)
-
         log("Writing captions")
         if pmode == "edit":
             settings = {**settings, "caption_language": settings.get("caption_language") or "en"}
@@ -1783,6 +1859,37 @@ def process(job, settings):
             meta = {**meta, "look": describe_video(client, src, info["duration"], work)}
         caps = make_captions(client, meta, segments, settings, job.get("note"), is_short, context,
                              dubbed=(pmode == "dub"), music_credit=music_credit, music_on_ig=(pmode != "song"))
+        hook = caps.pop("hook", "")
+        keywords = caps.pop("keywords", [])
+
+        # Smart reel (ideas from OpenShorts): follow the subject instead of a blurred background,
+        # word-by-word captions and a hook line at the top
+        reel = is_short and (settings.get("reel_style") or "smart") == "smart"
+        if reel and make_vertical and pmode != "edit":
+            try:
+                import scene_tools as ST
+                pieces = ST.plan_reframe(src, info["duration"], (info["width"], info["height"]), ST.scene_cuts(src),
+                                         follow_action=(settings.get("reel_wide") == "follow"))
+                if pieces:
+                    log(f"Smart reframe: {len(pieces)} shots, {sum(1 for p in pieces if p[2] == 'blur')} kept wide")
+                    src = ST.render_reframe(src, info, pieces, work / "reframed.mkv")
+                    info = probe(src)
+                    make_vertical = False
+            except Exception as e:
+                log(f"Smart reframe skipped ({str(e)[:200]}); using the blurred background")
+        subs_file = "subs.srt"
+        if reel:
+            import scene_tools as ST
+            want_hook = settings.get("reel_hook", True) and bool(hook)
+            if ST.write_reel_ass(segments, work / "subs.ass", hook if want_hook else "", info["duration"],
+                                 captions=bool(job.get("subtitles", True)) and any(sg.get("en") for sg in segments),
+                                 highlight=(pmode != "dub"), keywords=keywords):
+                has_subs, subs_file = True, "subs.ass"
+
+        log("Rendering video" + (" (converting to vertical for Shorts)" if make_vertical else ""))
+        final, thumb = render(src, info, dub, has_subs, logo, settings, work, music, make_vertical,
+                              voices=voices, new_music=new_music, subs_file=subs_file,
+                              progress=reel and settings.get("reel_progress", True))
 
         # Song on Instagram: Instagram gets the same picture with dialogue only (the song is attached by Instagram)
         igfile = None

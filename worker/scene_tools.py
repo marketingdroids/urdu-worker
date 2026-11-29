@@ -6,6 +6,7 @@ Built on open-source libraries:
   - librosa (ISC): music beat tracking
 All functions fail safe: if something can't be analysed they return None / empty results.
 """
+import re
 import subprocess
 from pathlib import Path
 
@@ -321,3 +322,186 @@ def render_edit(src, plan, size, fps, work):
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst.name, "-c", "copy", joined.name],
                    check=True, capture_output=True, cwd=str(work))
     return joined
+
+
+# ---------------------------------------------------------------- smart reframe (ideas from OpenShorts / Autocrop-vertical, MIT)
+def plan_reframe(src, duration, size, cuts=None, follow_action=False):
+    """Plan a 9:16 crop that follows the subject in each shot.
+
+    Returns [(start, end, mode, x0, x1)]: mode "crop" pans the crop window from x0 to x1 (source pixels, left edge),
+    mode "blur" keeps the whole picture on a blurred background (e.g. two people far apart). None if not useful."""
+    import cv2
+    w0, h0 = size
+    cw0 = int(h0 * 9 / 16) // 2 * 2
+    if cw0 >= w0 * 0.9:                        # already nearly vertical
+        return None
+    times, frames, _ = sample_frames(src, duration, width=480, max_frames=int(duration * 4) + 2, fps=4.0)
+    n, H, W = frames.shape
+    cw = int(W * cw0 / w0)
+    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    # faces are found on sharper frames (960 px wide, 2 per second), then lined up with the 4-per-second samples
+    ft, ff, _ = sample_frames(src, duration, width=960, max_frames=int(duration * 2) + 2, fps=2.0)
+    fscale = W / ff.shape[2]
+    f_x, f_sp = [], []
+    for f in ff:
+        faces = cascade.detectMultiScale(f, scaleFactor=1.12, minNeighbors=5, minSize=(max(24, int(ff.shape[1] * 0.05)),) * 2)
+        if len(faces):
+            big = max(faces, key=lambda r: r[2] * r[3])
+            fx = [x + fw / 2 for (x, y, fw, fh) in faces if fw * fh > 0.3 * big[2] * big[3]]
+            f_x.append(float(big[0] + big[2] / 2) * fscale - cw / 2)
+            f_sp.append((max(fx) - min(fx)) * fscale if len(fx) > 1 else 0.0)
+        else:
+            f_x.append(np.nan)
+            f_sp.append(0.0)
+    f_x, f_sp = np.array(f_x), np.array(f_sp)
+    nearest = np.clip(np.searchsorted(ft, times), 0, len(ft) - 1)
+    face_x, spread, sal_x = list(f_x[nearest]), list(f_sp[nearest]), []
+    prev = frames[0].astype(np.float32)
+    for k, f in enumerate(frames):
+        cur = f.astype(np.float32)
+        # where is the action? motion + detail: the crop-wide window holding the most of it
+        motion = np.abs(cur - prev).sum(axis=0)
+        edges = (cv2.Canny(f, 80, 180) > 0).sum(axis=0).astype(np.float32)
+        prof = motion / (motion.max() + 1e-6) + 0.35 * edges / (edges.max() + 1e-6)
+        win = np.convolve(prof, np.ones(cw), mode="valid")
+        centre_bias = 1 - 0.15 * np.abs(np.arange(len(win)) - (W - cw) / 2) / max(1, (W - cw) / 2)
+        sal_x.append(float(np.argmax(win * centre_bias)))
+        prev = cur
+    face_x, sal_x, spread = np.array(face_x), np.array(sal_x), np.array(spread)
+    bounds = [0.0] + sorted(c for c in (cuts or []) if 0.3 < c < duration - 0.3) + [duration]
+    pieces = []
+    scale = w0 / W
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        m = (times >= a) & (times < b)
+        if not m.any():
+            m = np.abs(times - (a + b) / 2) == np.min(np.abs(times - (a + b) / 2))
+        fx, ss = face_x[m], spread[m]
+        has_face = ~np.isnan(fx)
+        if has_face.mean() >= 0.3:                          # a person in this shot: follow the face only
+            if np.median(ss[has_face]) > cw * 0.85:          # two people far apart: show both
+                pieces.append((a, b, "blur", 0, 0))
+                continue
+            idx = np.arange(len(fx))
+            sx = np.interp(idx, idx[has_face], fx[has_face])
+        elif not follow_action:                           # wide shot without a person: show it all (Opus style)
+            pieces.append((a, b, "blur", 0, 0))
+            continue
+        else:
+            sx = sal_x[m]
+        sx = np.clip(sx, 0, W - cw)
+        # smooth, then pan in steps of up to ~2.5 s (static when the subject barely moves)
+        k = max(1, min(len(sx), 5))
+        smooth = np.convolve(np.pad(sx, (k // 2, k - 1 - k // 2), mode="edge"), np.ones(k) / k, mode="valid")
+        if np.ptp(smooth) < W * 0.06:
+            x = float(np.median(smooth)) * scale
+            pieces.append((a, b, "crop", x, x))
+            continue
+        steps = max(1, int(np.ceil((b - a) / 2.5)))
+        edges_t = np.linspace(a, b, steps + 1)
+        tm = times[m]
+        val = lambda t: float(np.interp(t, tm, smooth)) * scale if tm.size > 1 else float(smooth[0]) * scale
+        for s, e in zip(edges_t[:-1], edges_t[1:]):
+            pieces.append((float(s), float(e), "crop", val(s), val(e)))
+    maxx = w0 - cw0
+    return [(a, b, mode, float(np.clip(x0, 0, maxx)), float(np.clip(x1, 0, maxx))) for a, b, mode, x0, x1 in pieces]
+
+
+def render_reframe(src, info, pieces, out):
+    """Render the reframe plan as a 1080x1920 video (audio copied unchanged)."""
+    w0, h0 = info["width"], info["height"]
+    cw0 = int(h0 * 9 / 16) // 2 * 2
+    n = len(pieces)
+    fc = [f"[0:v]split={n}" + "".join(f"[p{i}]" for i in range(n))] if n > 1 else ["[0:v]null[p0]"]
+    for i, (a, b, mode, x0, x1) in enumerate(pieces):
+        d = max(0.04, b - a)
+        trim = f"[p{i}]trim=start={a:.3f}:end={b:.3f},setpts=PTS-STARTPTS"
+        if mode == "blur":
+            fc.append(f"{trim},split=2[b{i}][f{i}]")
+            fc.append(f"[b{i}]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=40,eq=brightness=-0.06:saturation=1.15[bb{i}]")
+            fc.append(f"[f{i}]scale=1080:-2:flags=lanczos[ff{i}]")
+            fc.append(f"[bb{i}][ff{i}]overlay=(W-w)/2:(H-h)/2,setsar=1[o{i}]")
+        else:
+            x = f"{x0:.1f}" if abs(x1 - x0) < 1 else f"'{x0:.1f}+({x1 - x0:.1f})*min(1,t/{d:.3f})'"
+            fc.append(f"{trim},crop={cw0}:{h0}:{x}:0,scale=1080:1920:flags=lanczos,setsar=1[o{i}]")
+    fc.append("".join(f"[o{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]")
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-filter_complex", ";".join(fc), "-map", "[v]"]
+    if info.get("has_audio"):
+        cmd += ["-map", "0:a:0", "-c:a", "pcm_s16le"]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-pix_fmt", "yuv420p", str(out)]
+    subprocess.run(cmd, check=True, capture_output=True)
+    return out
+
+
+# ---------------------------------------------------------------- reel captions (word by word) + hook
+def _ass_time(t):
+    t = max(0.0, t)
+    return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{t % 60:05.2f}"
+
+
+def _ass_text(s):
+    return s.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
+
+
+def write_reel_ass(segments, path, hook="", duration=0.0, words=True, captions=True, highlight=True, keywords=None):
+    """Big bold captions, 3 words at a time, the spoken word in yellow; optional hook line at the top."""
+    head = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Cap,DejaVu Sans,78,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,2,70,70,560,1
+Style: Hook,DejaVu Sans,62,&H00101010,&H00101010,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,20,0,8,90,90,230,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    ev = []
+    kw = {re.sub(r"[^\w']", "", k.lower()) for k in (keywords or []) for k in k.split()} - {""}
+    is_kw = lambda wd: re.sub(r"[^\w']", "", wd.lower()) in kw
+    GREEN = "{\\c&H0066E62E&}"          # keyword: green
+    WHITE = "{\\c&H00FFFFFF&}"
+    if hook:
+        h = _ass_text(hook.strip())
+        if len(h) > 20 and " " in h:                     # two balanced lines
+            mid = len(h) // 2
+            cut = min((i for i, c in enumerate(h) if c == " "), key=lambda i: abs(i - mid))
+            h = h[:cut] + "\\N" + h[cut + 1:]
+        end = min(3.6, duration or 3.6)
+        ev.append(f"Dialogue: 1,{_ass_time(0.15)},{_ass_time(end)},Hook,,0,0,0,,{{\\fad(180,250)}}{h}")
+    if captions:
+        for sg in segments:
+            text = (sg.get("en") or "").strip()
+            if not text:
+                continue
+            ws = text.split()
+            a, b = float(sg["start"]), float(sg["end"])
+            if b - a < 0.2:
+                continue
+            weights = np.array([len(w) + 2 for w in ws], dtype=float)
+            bounds = a + np.concatenate([[0], np.cumsum(weights)]) / weights.sum() * (b - a)
+            for c in range(0, len(ws), 3):
+                chunk = ws[c:c + 3]
+                cs, ce = bounds[c], bounds[min(c + 3, len(ws))]
+                pop = "{\\fscx112\\fscy112\\t(0,90,\\fscx100\\fscy100)}"
+                if words and highlight:
+                    for j in range(len(chunk)):
+                        parts = []
+                        for q, wd in enumerate(chunk):
+                            up = _ass_text(wd.upper())
+                            if q == j:
+                                parts.append("{\\c&H0000D7FF&}" + up + WHITE)
+                            elif is_kw(wd):
+                                parts.append(GREEN + up + WHITE)
+                            else:
+                                parts.append(up)
+                        ws_t, we_t = bounds[c + j], bounds[c + j + 1]
+                        ev.append(f"Dialogue: 0,{_ass_time(ws_t)},{_ass_time(we_t)},Cap,,0,0,0,,{pop if j == 0 else ''}{' '.join(parts)}")
+                else:
+                    txt = " ".join(GREEN + _ass_text(wd.upper()) + WHITE if is_kw(wd) else _ass_text(wd.upper()) for wd in chunk)
+                    ev.append(f"Dialogue: 0,{_ass_time(cs)},{_ass_time(ce)},Cap,,0,0,0,,{pop}{txt}")
+    Path(path).write_text(head + "\n".join(ev) + "\n", encoding="utf-8")
+    return bool(ev)
