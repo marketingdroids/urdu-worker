@@ -13,33 +13,58 @@ jobs:
   work:
     runs-on: ubuntu-latest
     timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      # How many videos are made at the same time. Change with a repository variable WORKER_SLOTS, e.g. [1] or [1,2,3]
+      matrix:
+        slot: ${{ fromJSON(vars.WORKER_SLOTS || '[1,2]') }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
+        id: py
         with:
           python-version: "3.12"
-          cache: pip
-          cache-dependency-path: worker/requirements.txt
 
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
-      - name: Install ffmpeg and fonts
-        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg fonts-dejavu-core
-
-      - name: Install Python packages
-        run: pip install -r worker/requirements.txt
-
-      - name: Install voice remover and voice matching
+      - name: ffmpeg and fonts (only if missing)
         run: |
-          pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
-          pip install demucs
-          pip install coqui-tts || echo "Voice matching could not be installed; normal Urdu voices will be used"
-          if [ -n "$HF_TOKEN" ]; then pip install pyannote.audio || echo "Speaker detection could not be installed; AI speaker guesses will be used"; fi
+          if ! command -v ffmpeg >/dev/null || ! fc-list | grep -qi dejavu; then
+            sudo apt-get update -q && sudo apt-get install -y -q ffmpeg fonts-dejavu-core
+          fi
+
+      - name: Check for speaker detection token
+        id: flags
+        run: echo "hf=$([ -n "$HF_TOKEN" ] && echo 1 || echo 0)" >> "$GITHUB_OUTPUT"
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
+      # All Python tools are saved after the first run, so later runs start in seconds instead of minutes
+      - name: Restore saved Python tools
+        id: venv
+        uses: actions/cache@v4
+        with:
+          path: ~/venv
+          key: venv-v3-${{ steps.py.outputs.python-version }}-${{ hashFiles('worker/requirements.txt') }}-hf${{ steps.flags.outputs.hf }}
+
+      - name: Install Python tools (first run only)
+        if: steps.venv.outputs.cache-hit != 'true'
+        run: |
+          python -m venv ~/venv
+          ~/venv/bin/pip install -q --upgrade pip
+          ~/venv/bin/pip install -q torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          ~/venv/bin/pip install -q -r worker/requirements.txt
+          ~/venv/bin/pip install -q demucs
+          ~/venv/bin/pip install -q coqui-tts || echo "Voice matching could not be installed; normal Urdu voices will be used"
+          if [ "${{ steps.flags.outputs.hf }}" = "1" ]; then ~/venv/bin/pip install -q pyannote.audio || echo "Speaker detection could not be installed"; fi
+
+      - name: Use saved Python tools
+        run: |
+          echo "$HOME/venv/bin" >> "$GITHUB_PATH"
+          ~/venv/bin/pip install -q --upgrade "yt-dlp[default]"   # YouTube changes often: always the newest downloader
 
       - name: Cache AI voice models
         uses: actions/cache@v4
@@ -60,4 +85,5 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           YTDLP_COOKIES: ${{ secrets.YTDLP_COOKIES }}
+          WORKER_SLOT: ${{ matrix.slot }}
         run: python worker/worker.py --once
