@@ -1258,6 +1258,102 @@ def process_episode(job, settings):
 
 
 # ---------------------------------------------------------------- one video or clip
+def save_checkpoint(job_id, stage, segments, duration):
+    """Save progress on the server so "Continue" can skip work that already succeeded."""
+    try:
+        clean = [{k: v for k, v in sg.items() if not str(k).startswith("_")} for sg in segments]
+        api("checkpoint", job=job_id, json_body={"stage": stage, "duration": duration, "segments": clean})
+    except Exception as e:
+        log(f"Couldn't save progress ({str(e)[:120]})")
+
+
+# ---------------------------------------------------------------- who is speaking (ideas from open-dubbing, Apache-2.0)
+def _diarize(vocals_wav):
+    """Speaker turns from the voice track with pyannote (needs a free HF_TOKEN). Returns [(start, end, label)] or None."""
+    token = os.environ.get("HF_TOKEN", "").strip()
+    if not token:
+        return None
+    try:
+        import torch
+        from pyannote.audio import Pipeline
+    except Exception:
+        log("Speaker detection (pyannote) is not installed; using the AI's speaker guesses")
+        return None
+    pipe = None
+    for name in ("pyannote/speaker-diarization-community-1", "pyannote/speaker-diarization-3.1"):
+        for kw in ("token", "use_auth_token"):
+            try:
+                pipe = Pipeline.from_pretrained(name, **{kw: token})
+                if pipe is not None:
+                    break
+            except TypeError:
+                continue
+            except Exception as e:
+                log(f"pyannote {name}: {str(e)[:150]}")
+                break
+        if pipe is not None:
+            break
+    if pipe is None:
+        log("Speaker detection unavailable (accept the pyannote model terms on huggingface.co with the account of your HF_TOKEN)")
+        return None
+    pcm = decode_pcm(vocals_wav)
+    out = pipe({"waveform": torch.from_numpy(pcm).unsqueeze(0), "sample_rate": SR})
+    ann = getattr(out, "speaker_diarization", out)
+    return [(float(t.start), float(t.end), str(lbl)) for t, _, lbl in ann.itertracks(yield_label=True)]
+
+
+def _median_pitch(pcm):
+    """Median voice pitch in Hz of a piece of the voice track (None if there isn't enough voice)."""
+    try:
+        import librosa
+        if len(pcm) < SR * 0.4:
+            return None
+        f0 = librosa.yin(pcm, fmin=65, fmax=500, sr=SR, frame_length=2048)
+        rms = librosa.feature.rms(y=pcm, frame_length=2048, hop_length=512)[0][: len(f0)]
+        voiced = f0[: len(rms)][rms > max(0.02, float(np.percentile(rms, 60)))]
+        return float(np.median(voiced)) if voiced.size >= 8 else None
+    except Exception:
+        return None
+
+
+def refine_speakers(segments, vocals_wav):
+    """Use the actual audio to tell speakers apart (pyannote) and, where the AI didn't say, man vs woman (pitch)."""
+    try:
+        turns = _diarize(vocals_wav)
+        if turns:
+            names = {}
+            for sg in segments:
+                best, best_ov = None, 0.0
+                for a, b, lbl in turns:
+                    ov = min(b, sg["end"]) - max(a, sg["start"])
+                    if ov > best_ov:
+                        best, best_ov = lbl, ov
+                if best is not None and best_ov > 0.2:
+                    names.setdefault(best, "S" + str(len(names) + 1))
+                    sg["spk"] = names[best]
+            log(f"Speaker detection: {len(names)} different voices found")
+        # one gender per speaker: the AI's majority vote; if the AI gave none, the voice pitch decides
+        vocals = None
+        by_spk = {}
+        for sg in segments:
+            by_spk.setdefault(sg.get("spk") or "A", []).append(sg)
+        for spk, lines in by_spk.items():
+            votes = [l.get("g") for l in lines if l.get("g") in ("m", "f", "c")]
+            if votes:
+                g = max(set(votes), key=votes.count)
+            else:
+                if vocals is None:
+                    vocals = decode_pcm(vocals_wav)
+                pieces = [vocals[int(l["start"] * SR):int(l["end"] * SR)] for l in lines]
+                f0 = _median_pitch(np.concatenate(pieces)) if pieces else None
+                g = "m" if (f0 is None or f0 < 165) else "f"
+            for l in lines:
+                l["g"] = g
+    except Exception as e:
+        log(f"Speaker refinement skipped ({str(e)[:150]})")
+    return segments
+
+
 class LogoFound(RuntimeError):
     pass
 
@@ -1381,12 +1477,20 @@ def process(job, settings):
                  "-c:v", "libx264", "-preset", "ultrafast", "-crf", "8", "-c:a", "pcm_s16le", str(cut)])
             src, info, changed = cut, probe(cut), True
 
+        # "Continue": reuse the transcript / dub script saved by the last try, so no AI work is repeated
+        ck = job.get("checkpoint") or {}
+        use_ck = (pmode != "edit" and not job.get("note") and isinstance(ck.get("segments"), list)
+                  and abs(float(ck.get("duration") or 0) - info["duration"]) < 1.0)
         if pmode == "edit":
             segments = []                     # an edit is set to music: no dialogue needed
+        elif use_ck:
+            segments = ck["segments"]
+            log(f"Continuing from the last try: reusing its {'dub script' if ck.get('stage') == 'script' else 'transcript'}")
         elif kind == "clip" and job.get("segments") is not None and not job.get("note") and not changed:
             segments = job["segments"]       # already transcribed with the episode
         elif info["has_audio"]:
             segments = transcribe(client, extract_audio(src, work), info["duration"], work, job.get("note"))
+            save_checkpoint(job["id"], "transcript", segments, info["duration"])
         else:
             segments = []
         log(f"{len(segments)} spoken lines")
@@ -1395,11 +1499,14 @@ def process(job, settings):
         has_subs = False
         if pmode == "dub":
             style = settings.get("dub_style") or "characters"
-            if any(sg["ur"] or sg["en"] for sg in segments):
+            if any(sg["ur"] or sg["en"] for sg in segments) and not (use_ck and ck.get("stage") == "script"):
                 segments = adapt_script(client, segments, info["duration"], meta["title"], style, job.get("note"))
+                save_checkpoint(job["id"], "script", segments, info["duration"])
             stems = None
             if info["has_audio"] and any(sg["ur"] for sg in segments):
                 stems = separate_stems(src, work)          # (voices, music & effects)
+            if stems and style != "narrator":
+                segments = refine_speakers(segments, stems[0])
             if any(sg["ur"] for sg in segments):
                 dub = build_dub(segments, settings, info["duration"], work,
                                 vocals_wav=stems[0] if stems else None, style=style)
