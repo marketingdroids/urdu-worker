@@ -89,7 +89,7 @@ def find_logo(frames):
 
 
 # ---------------------------------------------------------------- talking person / reaction cam
-def find_talking(times, frames, size):
+def find_talking(times, frames, size, allow_cut=False):
     """Find a person talking to the camera (reaction cam, split screen, or full-screen talking parts).
 
     Returns {"crop": (x, y, w, h) in source pixels or None, "cut": [(start, end), ...]}."""
@@ -116,8 +116,10 @@ def find_talking(times, frames, size):
     share = len(best) / n
     if share < 0.15:
         return result
-    cx, cy, fw, fh = np.median([fc for i, fc in allf if i in best and abs(fc[0] - anchor[0]) < 0.07
-                                and abs(fc[1] - anchor[1]) < 0.07], axis=0)
+    members_fc = np.array([fc for i, fc in allf if i in best and abs(fc[0] - anchor[0]) < 0.07
+                           and abs(fc[1] - anchor[1]) < 0.07])
+    cx, cy, fw, fh = np.median(members_fc, axis=0)
+    still = float(np.std(members_fc[:, 0]) + np.std(members_fc[:, 1]))      # a webcam doesn't move; film actors do
     w0, h0 = size
 
     # 1) The person is on screen most of the time in one part of the frame -> keep the other part (the scene)
@@ -133,7 +135,8 @@ def find_talking(times, frames, size):
         elif vsplit is not None:                                  # side by side
             x = int(vsplit * w0) // 2 * 2
             crop = (0, 0, x, h0) if cx > vsplit else (x, 0, w0 - x, h0)
-        else:                                                     # small webcam box in a corner
+        elif fw < 0.16 and still < 0.012 and (cx < 0.3 or cx > 0.7) and (cy < 0.35 or cy > 0.65):
+            # small, perfectly still webcam box in a corner
             bx0, bx1 = max(0.0, cx - fw * 1.6), min(1.0, cx + fw * 1.6)
             by0, by1 = max(0.0, cy - fh * 1.4), min(1.0, cy + fh * 2.2)
             options = []
@@ -146,6 +149,8 @@ def find_talking(times, frames, size):
             if by1 < 0.5:
                 options.append((0, int(by1 * h0), w0, h0 - int(by1 * h0)))
             crop = max(options, key=lambda c: c[2] * c[3]) if options else None
+        else:
+            crop = None                                           # probably a film shot: leave the picture alone
         if crop and crop[2] * crop[3] >= 0.3 * w0 * h0:
             x, y, w, h = [int(v) // 2 * 2 for v in crop]
             result["crop"] = (x, y, w, h)
@@ -153,7 +158,7 @@ def find_talking(times, frames, size):
             return result
 
     # 2) The person fills the screen some of the time (talking between clips) -> cut those parts out
-    if fw >= 0.08 and share < 0.9:
+    if allow_cut and fw >= 0.08 and share < 0.9 and still < 0.02:
         step = float(times[1] - times[0]) if len(times) > 1 else 0.5
         hit = np.zeros(n, dtype=bool)
         hit[best] = True
@@ -178,20 +183,22 @@ def find_talking(times, frames, size):
 
 
 def _split_line(frames, horizontal=True):
-    """Position (0..1) of a straight split line between two stacked videos, or None."""
+    """Position (0..1) of a straight split line between two stacked videos, or None.
+
+    A real split screen has a break that runs across the WHOLE width (or height) in every frame,
+    near the middle. Edges inside a film picture don't."""
     H, W = frames.shape[1:]
-    acc = np.zeros(H if horizontal else W, dtype=np.float32)
-    for f in frames[:: max(1, len(frames) // 30)]:
-        diff = np.abs(np.diff(f.astype(np.float32), axis=0 if horizontal else 1))
-        acc[1:] += diff.mean(axis=1 if horizontal else 0)
-    lo, hi = int(len(acc) * 0.25), int(len(acc) * 0.75)
-    seg = acc[lo:hi]
-    if seg.size == 0:
-        return None
-    k = int(np.argmax(seg))
-    if seg[k] < 3 * (np.median(acc) + 1e-6):
-        return None
-    return (lo + k) / len(acc)
+    n_lines = H if horizontal else W
+    lo, hi = int(n_lines * 0.42), int(n_lines * 0.58)
+    cover = np.zeros(n_lines, dtype=np.float32)
+    sample = frames[:: max(1, len(frames) // 30)]
+    for f in sample:
+        g = f.astype(np.int16)
+        d = np.abs(np.diff(g, axis=0 if horizontal else 1)) > 18          # strong jump between neighbour lines
+        cover[1:] += d.mean(axis=1 if horizontal else 0)
+    cover /= max(1, len(sample))
+    k = lo + int(np.argmax(cover[lo:hi]))
+    return k / n_lines if cover[k] >= 0.6 else None
 
 
 def apply_cleanup(src, info, plan, out):

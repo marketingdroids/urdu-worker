@@ -735,9 +735,10 @@ Story notes (who is who, tone, terms; follow them):
 Style rules:
 {style_rules}
 - Keep the meaning, attitude, emotion and jokes. Adapt jokes and idioms to Pakistani equivalents. Insults stay clean but punchy.
-- Keep character names, attack names and catchphrases as they are (e.g. "Kamehameha!", "Final Flash").
-- Write NAMES and English words in English letters inside the Urdu sentence (e.g. "میں Steve Rogers ہوں",
-  "ہم Avengers تھے", "یہ plan کام کرے گا") so the voice pronounces them correctly. Everything else in Urdu script.
+- Keep character names, attack names and catchphrases (e.g. Kamehameha, Final Flash), but WRITE THEM IN URDU SCRIPT
+  the way they sound: "Steve Rogers" -> "اسٹیو راجرز", "Avengers" -> "ایوینجرز", "Thanos" -> "تھانوس",
+  "Kamehameha" -> "کامے ہامے ہا", "plan" -> "پلان".
+- NEVER use English letters anywhere in "ur": the Urdu voice cannot read mixed English and Urdu letters.
 - Short shouts stay short ("Kya?!", "Nahin!", "Ruko!", "Chalo!"). Write sounds and exclamations in Urdu script
   ("Uh-oh" -> "اوہو", "Wow" -> "واہ", "Hmm" -> "ہمم"), never as English letters.
 - Urdu verbs and adjectives follow gender: a woman says "main gayi / thak gayi hoon", a man "main gaya". Match the
@@ -771,7 +772,8 @@ Rules:
 - Third person ("Goku ab apni poori power laga deta hai"), present tense, short sentences.
 - One narration line per input line, written for that moment. LENGTH IS CRITICAL: never go over its "max" characters.
 - Leave "ur" EMPTY ("") for 1-3 iconic moments where viewers should hear the original line (a famous shout, attack name or punchline).
-- Keep names and attack names as they are, written in English letters (e.g. "Goku", "Avengers"). Everything else in Urdu script.
+- Keep names and attack names, but write them in Urdu script the way they sound ("Goku" -> "گوکو", "Avengers" -> "ایوینجرز").
+  NEVER use English letters: the Urdu voice cannot read them.
 
 Return ONLY JSON: {{"lines": [{{"i": 1, "ur": "...", "emo": "excited"}}]}} with one item per input line.
 "emo" is one of neutral, happy, excited, angry, sad, scared, whisper, sarcastic, calm (the narrator's tone).
@@ -801,7 +803,7 @@ Return ONLY JSON:
   "genre_tone": "e.g. anime action, comedy, drama, documentary; the mood",
   "characters": [{{"name": "...", "gender": "male/female/child", "speaks_like": "e.g. arrogant villain, calm teacher, hyper kid"}}],
   "relationships": "who are friends / enemies / family, so the writer picks tum / aap / tu correctly",
-  "terms": [{{"en": "a name, attack, place or special word", "ur": "how to say it in the Urdu dub (often unchanged)"}}]}}
+  "terms": [{{"en": "a name, attack, place or special word", "ur": "how it is written in URDU SCRIPT in the dub, the way it sounds (e.g. Avengers = ایوینجرز)"}}]}}
 
 Dialogue (English, with times):
 {dialogue}"""
@@ -934,10 +936,10 @@ def adapt_script(client, segments, duration, title, style, note, settings=None, 
 # ---------------------------------------------------------------- Urdu voices
 URDU_VOICES = {"m": ["ur-PK-AsadNeural", "ur-IN-SalmanNeural"], "f": ["ur-PK-UzmaNeural", "ur-IN-GulNeural"]}
 # rate %, pitch Hz, volume %  (edge-tts prosody per emotion)
-EMOTION_PROSODY = {
-    "neutral": (0, 0, 0), "calm": (-6, -2, -5), "happy": (6, 4, 5), "excited": (10, 6, 10),
-    "angry": (6, -3, 15), "shouting": (8, 2, 25), "sad": (-10, -5, -10), "scared": (8, 6, -5),
-    "whisper": (-6, -2, -35), "sarcastic": (-4, 2, 0),
+EMOTION_PROSODY = {      # gentle: stronger changes make the voice sound bent and unnatural
+    "neutral": (0, 0, 0), "calm": (-4, -1, -3), "happy": (3, 2, 3), "excited": (5, 3, 6),
+    "angry": (3, -2, 8), "shouting": (4, 1, 14), "sad": (-6, -3, -6), "scared": (4, 3, -3),
+    "whisper": (-4, -1, -20), "sarcastic": (-2, 1, 0),
 }
 PITCH_VARIANTS = [0, -8, 9, -14, 14]
 MAX_TTS_RATE = 30            # % faster at most when a line has to fit its time (more sounds rushed)
@@ -975,9 +977,10 @@ def _fmt_prosody(rate, pitch, vol):
     return f"{int(rate):+d}%", f"{int(pitch):+d}Hz", f"{int(max(-90, min(90, vol))):+d}%"
 
 
-ROMAN_FIX_PROMPT = """These Urdu dub lines are written in English letters (Roman Urdu) or English. Rewrite each one in
-URDU SCRIPT so an Urdu text-to-speech voice can read it. Keep the meaning and the casual tone. Keep only names,
-brands and attack names in English letters (e.g. "Steve Rogers", "Avengers"). Sounds: "Uh-oh" -> "اوہو", "Wow" -> "واہ".
+ROMAN_FIX_PROMPT = """These Urdu dub lines contain English letters (Roman Urdu, English words or names). Rewrite each one
+COMPLETELY in URDU SCRIPT so an Urdu text-to-speech voice can read it smoothly. Keep the meaning and the casual tone.
+Write names and English words the way they sound in Urdu script: "Steve Rogers" -> "اسٹیو راجرز", "Avengers" -> "ایوینجرز",
+"plan" -> "پلان". Sounds: "Uh-oh" -> "اوہو", "Wow" -> "واہ". The result must contain NO English letters at all.
 Return ONLY JSON: {{"lines": [{{"i": 1, "ur": "..."}}]}}
 
 Lines:
@@ -985,10 +988,8 @@ Lines:
 
 
 def _is_roman(t):
-    """True when a line is (mostly) English letters: the Urdu voice can't read it."""
-    arabic = len(re.findall(r"[\u0600-\u06FF]", t or ""))
-    latin = len(re.findall(r"[A-Za-z]", t or ""))
-    return latin >= 3 and arabic < latin * 0.5
+    """True when a line has English letters in it: the Urdu voice stumbles over mixed scripts."""
+    return len(re.findall(r"[A-Za-z]", t or "")) >= 2
 
 
 def fix_roman_lines(client, segments):
@@ -1064,7 +1065,8 @@ async def _tts_all(segments, voices, duration, work):
             if alt:
                 tries.append((alt, rate, dp, vol))
             tries.append((voice, 0, 0, 0))
-            if _is_roman(text):     # still English letters: an Indian-English voice can read Roman Urdu acceptably
+            if len(re.findall(r"[A-Za-z]", text)) > 2 * len(re.findall(r"[\u0600-\u06FF]", text)):
+                # still mostly English letters: an Indian-English voice can read Roman Urdu acceptably
                 g = "f" if voice in ("ur-PK-UzmaNeural", "ur-IN-GulNeural") else "m"
                 tries.append(("en-IN-NeerjaNeural" if g == "f" else "en-IN-PrabhatNeural", rate, 0, vol))
             ok = False
@@ -1208,7 +1210,7 @@ def match_pitch(voices, segments, vocals_wav):
         if not f0:
             continue
         target = TTS_BASE_PITCH.get(voice, 150)
-        shift = int(max(-25, min(25, (f0 - target) * 0.6)))      # go 60% of the way, at most 25 Hz
+        shift = int(max(-12, min(12, (f0 - target) * 0.4)))      # a gentle nudge only: big shifts sound robotic
         out[spk] = (voice, base + shift)
         log(f"Voice for {spk}: original {f0:.0f} Hz, Urdu voice {target} Hz, pitch {shift:+d} Hz")
     return out
@@ -1762,7 +1764,7 @@ def inspect_and_clean(src, info, settings, work):
         del frames
         if clean:
             t2, f2, _ = ST.sample_frames(src, info["duration"], width=960, max_frames=120)
-            plan = ST.find_talking(t2, f2, size)
+            plan = ST.find_talking(t2, f2, size, allow_cut=bool(settings.get("cut_talking")))
             del f2
             out = ST.apply_cleanup(src, info, plan, work / "cleaned.mkv")
             if out:
@@ -1868,10 +1870,16 @@ def process(job, settings):
 
         # Someone else's logo? Reaction cam / talking person? (OpenCV + PySceneDetect)
         warning, changed = "", False
+        orig_short_side = min(info["width"], info["height"])            # size as received, before any cropping
         src, info, warning, changed = inspect_and_clean(src, info, settings, work)
-        if 0 < min(info["width"], info["height"]) < 600:
-            low = (f"Low quality source ({min(info['width'], info['height'])}p): YouTube only gave the worker a small copy, "
-                   f"so the result will look soft. For full quality, download the video yourself and upload the file on Add videos.")
+        if 0 < orig_short_side < 600:
+            uploaded = "/storage/uploads/" in job["url"]
+            if uploaded:
+                low = (f"Low quality source ({orig_short_side}p): the uploaded file itself is only {orig_short_side}p, "
+                       f"so the result will look soft. Upload a 720p or 1080p copy for a sharp video.")
+            else:
+                low = (f"Low quality source ({orig_short_side}p): the site only gave the worker a small copy, so the result "
+                       f"will look soft. For full quality, download the video yourself and upload the file on Add videos.")
             warning = (warning + " " + low).strip() if warning else low
             log(low)
 
