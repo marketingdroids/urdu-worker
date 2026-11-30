@@ -449,7 +449,8 @@ def _ass_text(s):
     return s.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
 
 
-def write_reel_ass(segments, path, hook="", duration=0.0, words=True, captions=True, highlight=True, keywords=None, clean=False):
+def write_reel_ass(segments, path, hook="", duration=0.0, hook_full=False, words=True, captions=True, highlight=True,
+                   keywords=None, clean=False):
     """Big bold captions, 3 words at a time, the spoken word in yellow; optional hook line at the top."""
     head = """[Script Info]
 ScriptType: v4.00+
@@ -478,8 +479,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             mid = len(h) // 2
             cut = min((i for i, c in enumerate(h) if c == " "), key=lambda i: abs(i - mid))
             h = h[:cut] + "\\N" + h[cut + 1:]
-        end = min(3.6, duration or 3.6)
-        ev.append(f"Dialogue: 1,{_ass_time(0.15)},{_ass_time(end)},Hook,,0,0,0,,{{\\fad(180,250)}}{h}")
+        if hook_full and duration > 4:
+            # pops in, then stays on screen until the end
+            ev.append(f"Dialogue: 1,{_ass_time(0.15)},{_ass_time(duration)},Hook,,0,0,0,,"
+                      f"{{\\fad(180,0)\\fscx70\\fscy70\\t(0,220,\\fscx108\\fscy108)\\t(220,380,\\fscx100\\fscy100)}}{h}")
+        else:
+            end = min(3.6, duration or 3.6)
+            ev.append(f"Dialogue: 1,{_ass_time(0.15)},{_ass_time(end)},Hook,,0,0,0,,{{\\fad(180,250)}}{h}")
     if captions and clean:
         # clean subtitles: the whole sentence, plain white with a soft shadow (like hand-edited channels)
         for sg in segments:

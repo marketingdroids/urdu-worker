@@ -1411,6 +1411,26 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vert
         fc.append(f"[{logo_idx}:v]scale={lw}:-1:flags=lanczos,format=rgba,colorchannelmixer=aa={op:.2f}[lg]")
         fc.append(f"{v}[lg]overlay={x}:{y}:shortest=1[vl]")
         v = "[vl]"
+    # Text watermark (e.g. "@YourChannel") instead of a logo picture
+    wm = (settings.get("watermark_text") or "").strip() if settings.get("watermark_mode") == "text" else ""
+    if wm:
+        size = max(18, int(min(w, h) * float(settings.get("watermark_size_pct") or 3.6) / 100))
+        op = min(1.0, max(0.1, float(settings.get("logo_opacity") or 0.75)))
+        m = max(12, int(min(w, h) * 0.035))
+        pos = settings.get("watermark_position") or settings.get("logo_position") or "top-left"
+        if pos == "center":            # over the middle of the picture: can't be cropped away
+            x, y = "(w-tw)/2", "(h-th)/2+h*0.06"
+        elif pos == "moving":          # drifts slowly around the picture: can't be blurred in one spot
+            x = "(w-tw)/2+w*0.22*sin(t/6.5)"
+            y = "(h-th)/2+h*0.14*sin(t/9.3+1.2)"
+        else:
+            x = f"{m}" if "left" in pos else f"w-tw-{m}"
+            y = f"{m}" if "top" in pos else f"h-th-{m}"
+        txt = wm.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\u2019").replace("%", "\\%")
+        font = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+        fc.append(f"{v}drawtext=fontfile={font}:text='{txt}':fontsize={size}:fontcolor=white@{op:.2f}:"
+                  f"shadowcolor=black@{op * 0.6:.2f}:shadowx=2:shadowy=2:x={x}:y={y}[vw]")
+        v = "[vw]"
     if v == "[0:v]":
         fc.append("[0:v]null[vout]")
     else:
@@ -1904,6 +1924,12 @@ def process(job, settings):
         warning, changed = "", False
         chosen_music = ""
         orig_short_side = min(info["width"], info["height"])            # size as received, before any cropping
+        if job.get("mirror"):              # left <-> right, before any text is drawn (so text stays readable)
+            mirrored = work / "mirrored.mkv"
+            run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vf", "hflip", "-map", "0:v:0", "-map", "0:a:0?",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "8", "-c:a", "copy", str(mirrored)])
+            src, info = mirrored, probe(mirrored)
+            log("Mirrored the video (left and right swapped)")
         src, info, warning, changed = inspect_and_clean(src, info, settings, work)
         if 0 < orig_short_side < 600:
             uploaded = "/storage/uploads/" in job["url"]
@@ -2018,7 +2044,7 @@ def process(job, settings):
             log("Dialogue kept; old music replaced")
 
         logo = None
-        if settings.get("logo_url"):
+        if settings.get("logo_url") and settings.get("watermark_mode") != "text":
             r = requests.get(settings["logo_url"], timeout=60)
             r.raise_for_status()
             logo = work / ("logo" + Path(settings["logo_url"]).suffix)
@@ -2066,6 +2092,7 @@ def process(job, settings):
             import scene_tools as ST
             want_hook = settings.get("reel_hook", True) and bool(hook)
             if ST.write_reel_ass(segments, work / "subs.ass", hook if want_hook else "", info["duration"],
+                                 hook_full=bool(settings.get("reel_hook_full")),
                                  captions=bool(job.get("subtitles", True)) and any(sg.get("en") for sg in segments),
                                  highlight=(pmode != "dub"), keywords=keywords,
                                  clean=(settings.get("reel_captions") == "clean")):
@@ -2177,6 +2204,44 @@ def fetch_music(mf):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def apply_color_filter(job, settings):
+    """Re-colour the finished video with the filter you chose on the review page (the original is kept)."""
+    f = job["filter"]
+    work = Path(tempfile.mkdtemp(prefix=f"filter{job['id']}_", dir=RUN_DIR))
+    try:
+        log(f"Job {job['id']}: adding the '{f['name']}' colour filter")
+        preset, crf = QUALITY.get(settings.get("video_quality") or "high", QUALITY["high"])
+        counts = {}
+        for key, url in (("social", f.get("video_url")), ("socialig", f.get("ig_url"))):
+            if not url:
+                continue
+            src = work / f"{key}_in.mp4"
+            r = requests.get(url, timeout=600)
+            r.raise_for_status()
+            src.write_bytes(r.content)
+            out = work / f"{key}.mp4"
+            # one or more filters in a row; each one blended with the picture by its strength
+            chain = f.get("chain") or ([[f["ffmpeg"], 100]] if f.get("ffmpeg") else [])
+            fc, cur = ["[0:v]format=yuv420p[c0]"], "c0"
+            for i, (flt, strength) in enumerate(chain):
+                nxt = f"c{i + 1}"
+                if int(strength) >= 100:
+                    fc.append(f"[{cur}]{flt},format=yuv420p[{nxt}]")
+                else:
+                    fc.append(f"[{cur}]split=2[a{i}][b{i}]")
+                    fc.append(f"[b{i}]{flt},format=yuv420p[f{i}]")
+                    fc.append(f"[a{i}][f{i}]blend=all_mode=normal:all_opacity={int(strength) / 100:.2f},format=yuv420p[{nxt}]")
+                cur = nxt
+            run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-filter_complex", ";".join(fc), "-map", f"[{cur}]",
+                 "-map", "0:a?", "-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-c:a", "copy",
+                 "-movflags", "+faststart", str(out)])
+            counts[f"{key}_chunks"] = upload_file(job["id"], key, out)
+        api("filter_done", job["id"], json_body=counts)
+        log(f"Job {job['id']}: filter added")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def _loop(args, started):
     done = 0
     idle_since = None
@@ -2206,6 +2271,10 @@ def _loop(args, started):
             continue
         idle_since = None
         try:
+            if job.get("filter"):
+                apply_color_filter(job, res.get("settings") or {})
+                done += 1
+                continue
             process(job, res.get("settings") or {})
         except Exception as e:
             traceback.print_exc()
