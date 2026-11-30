@@ -449,7 +449,7 @@ def _ass_text(s):
     return s.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
 
 
-def write_reel_ass(segments, path, hook="", duration=0.0, words=True, captions=True, highlight=True, keywords=None):
+def write_reel_ass(segments, path, hook="", duration=0.0, words=True, captions=True, highlight=True, keywords=None, clean=False):
     """Big bold captions, 3 words at a time, the spoken word in yellow; optional hook line at the top."""
     head = """[Script Info]
 ScriptType: v4.00+
@@ -461,6 +461,7 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Cap,DejaVu Sans,78,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,2,70,70,560,1
+Style: Clean,DejaVu Sans,54,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,0,0,0,0,100,100,0,0,1,2.2,3,2,90,90,430,1
 Style: Hook,DejaVu Sans,62,&H00101010,&H00101010,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,20,0,8,90,90,230,1
 
 [Events]
@@ -479,6 +480,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             h = h[:cut] + "\\N" + h[cut + 1:]
         end = min(3.6, duration or 3.6)
         ev.append(f"Dialogue: 1,{_ass_time(0.15)},{_ass_time(end)},Hook,,0,0,0,,{{\\fad(180,250)}}{h}")
+    if captions and clean:
+        # clean subtitles: the whole sentence, plain white with a soft shadow (like hand-edited channels)
+        for sg in segments:
+            text = (sg.get("en") or "").strip()
+            if text and float(sg["end"]) - float(sg["start"]) >= 0.2:
+                ev.append(f"Dialogue: 0,{_ass_time(float(sg['start']))},{_ass_time(float(sg['end']))},Clean,,0,0,0,,"
+                          f"{{\\fad(120,120)}}{_ass_text(text)}")
+        captions = False
     if captions:
         for sg in segments:
             text = (sg.get("en") or "").strip()

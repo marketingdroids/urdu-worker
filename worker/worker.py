@@ -1738,6 +1738,37 @@ def refine_speakers(segments, vocals_wav):
     return segments
 
 
+MOOD_WORDS = {
+    "epic": ["epic", "powerful", "intense", "heroic", "battle", "fight", "hype", "action"],
+    "action": ["action", "fight", "battle", "fast", "chase"],
+    "sad": ["sad", "emotional", "tragic", "melancholy", "loss", "grief", "touching"],
+    "funny": ["funny", "comedy", "comic", "humor", "humour", "silly", "playful"],
+    "happy": ["happy", "joy", "cheerful", "uplifting", "fun", "wholesome"],
+    "calm": ["calm", "peaceful", "relaxed", "chill", "quiet"],
+    "suspense": ["suspense", "tense", "scary", "dark", "mysterious", "horror", "thriller"],
+    "romantic": ["romantic", "love", "tender"],
+}
+
+
+def choose_track(tracks, look=""):
+    """Pick the library track whose mood fits the scene (tracks arrive least-recently-used first)."""
+    if not tracks:
+        return None
+    if len(tracks) == 1 or not look:
+        return tracks[0]
+    m = re.search(r"Mood:\s*([^|]+)", look)
+    mood_text = (m.group(1) if m else look).lower()
+    wanted = [mood for mood, words in MOOD_WORDS.items() if any(w in mood_text for w in words)]
+    for t in tracks:
+        if (t.get("mood") or "") in wanted:
+            log(f"Music matched to the {t['mood']} mood: {t['name']}")
+            return t
+    for t in tracks:
+        if (t.get("mood") or "any") == "any":
+            return t
+    return tracks[0]
+
+
 class LogoFound(RuntimeError):
     pass
 
@@ -1812,7 +1843,8 @@ def make_cinematic_edit(src, info, settings, work):
     tracks = settings.get("music") or []
     if not tracks:
         raise RuntimeError("Cinematic edit needs music. Add tracks in Music → Your library.")
-    track = random.choice(tracks)
+    track = choose_track(tracks, settings.get("_look", ""))
+    settings["_music_file"] = track.get("file", "")
     r = requests.get(track["url"], timeout=120)
     r.raise_for_status()
     music = work / ("editmusic" + (Path(track["url"]).suffix or ".mp3"))
@@ -1870,6 +1902,7 @@ def process(job, settings):
 
         # Someone else's logo? Reaction cam / talking person? (OpenCV + PySceneDetect)
         warning, changed = "", False
+        chosen_music = ""
         orig_short_side = min(info["width"], info["height"])            # size as received, before any cropping
         src, info, warning, changed = inspect_and_clean(src, info, settings, work)
         if 0 < orig_short_side < 600:
@@ -1941,7 +1974,11 @@ def process(job, settings):
             if dub and stems and (settings.get("bg_mode") or "music") == "music":
                 music = stems[1]
         elif pmode == "edit":
+            if len(settings.get("music") or []) > 1 and not meta.get("look"):
+                meta = {**meta, "look": describe_video(client, src, info["duration"], work)}
+            settings = {**settings, "_look": meta.get("look", "")}
             src, info, new_music, music_credit = make_cinematic_edit(src, info, settings, work)
+            chosen_music = settings.get("_music_file", "")
             context = (context + " This is a cinematic fan EDIT set to music (no dialogue). Title style: a short, punchy "
                        "Roman Urdu / Hinglish meme line like Pakistani edit pages use (e.g. \"Futtt Lo Yaha Se 😂\", "
                        "\"Bhai ne mood bana diya\"), then the character or movie names. Never a single word. Add #edit to the hashtags.").strip()
@@ -1957,7 +1994,10 @@ def process(job, settings):
             if not tracks:      # song mode without a library: YouTube gets the dialogue only
                 track = None
             else:
-                track = random.choice(tracks)
+                if len(tracks) > 1 and not meta.get("look"):          # look first, so the music fits the mood
+                    meta = {**meta, "look": describe_video(client, src, info["duration"], work)}
+                track = choose_track(tracks, meta.get("look", ""))
+                chosen_music = track.get("file", "")
         if pmode in ("music", "song") and track:
             log(f"New background music: {track['name']}")
             r = requests.get(track["url"], timeout=120)
@@ -1998,7 +2038,8 @@ def process(job, settings):
             settings = {**settings, "caption_language": settings.get("caption_language") or "en"}
         # Let the AI look at the video when the words alone don't say what it is about
         spoken_words = sum(len((sg.get("en") or "").split()) for sg in segments)
-        if pmode in ("edit", "music", "song", "asis") or spoken_words < 40 or is_generic_title(meta["title"]):
+        if (pmode in ("edit", "music", "song", "asis") or spoken_words < 40 or is_generic_title(meta["title"])) \
+                and not meta.get("look"):
             meta = {**meta, "look": describe_video(client, src, info["duration"], work)}
         caps = make_captions(client, meta, segments, settings, job.get("note"), is_short, context,
                              dubbed=(pmode == "dub"), music_credit=music_credit, music_on_ig=(pmode != "song"))
@@ -2026,7 +2067,8 @@ def process(job, settings):
             want_hook = settings.get("reel_hook", True) and bool(hook)
             if ST.write_reel_ass(segments, work / "subs.ass", hook if want_hook else "", info["duration"],
                                  captions=bool(job.get("subtitles", True)) and any(sg.get("en") for sg in segments),
-                                 highlight=(pmode != "dub"), keywords=keywords):
+                                 highlight=(pmode != "dub"), keywords=keywords,
+                                 clean=(settings.get("reel_captions") == "clean")):
                 has_subs, subs_file = True, "subs.ass"
 
         log("Rendering video" + (" (converting to vertical for Shorts)" if make_vertical else ""))
@@ -2055,7 +2097,7 @@ def process(job, settings):
             "video_chunks": vchunks, "thumb_chunks": tchunks,
             "source_title": meta["title"], "source_uploader": meta["uploader"],
             "duration": int(info["duration"]), "transcript": transcript, "is_short": is_short, "igvideo_chunks": igchunks,
-            "warning": warning, **caps,
+            "warning": warning, "music_file": chosen_music, **caps,
         })
         log(f"Job {job['id']}: ready for review. AI used: " + ", ".join(f"{k}: {v}" for k, v in USED.items()))
     finally:
