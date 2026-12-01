@@ -1360,7 +1360,8 @@ def wm_filter(wm, w, h):
     spots = {
         "center": ("(w-tw)/2", "(h-th)/2"),
         "upper": ("(w-tw)/2", "h*0.22-th/2"),
-        "lower": ("(w-tw)/2", "h*0.70-th/2"),
+        "lower": ("(w-tw)/2", "h*0.84-th/2"),
+        "mid-left": (f"{m}", "(h-th)/2"), "mid-right": (f"w-tw-{m}", "(h-th)/2"),
         "top-left": (f"{m}", f"{m}"), "top-right": (f"w-tw-{m}", f"{m}"),
         "bottom-left": (f"{m}", f"h-th-{m}"), "bottom-right": (f"w-tw-{m}", f"h-th-{m}"),
     }
@@ -1457,12 +1458,14 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vert
     if has_subs:
         size = int(settings.get("subtitle_size") or 14)
         align = 6 if settings.get("subtitle_position") == "top" else 2  # SSA numbering: 6 = top centre
-        style = (f"FontName=DejaVu Sans,Fontsize={size},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+        fdir = settings.get("_fontsdir")
+        fdo = f":fontsdir={fdir}" if fdir else ""
+        style = (f"FontName={settings.get('_capfont') if fdir else 'DejaVu Sans'},Fontsize={size},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
                  f"BackColour=&H80000000,BorderStyle=1,Outline=2,Shadow=0,MarginV=28,Alignment={align}")
         if subs_file.endswith(".ass"):          # reel captions carry their own styling
-            fc.append(f"{v}subtitles={subs_file}[vs]")
+            fc.append(f"{v}subtitles={subs_file}{fdo}[vs]")
         else:
-            fc.append(f"{v}subtitles=subs.srt:force_style='{style}'[vs]")
+            fc.append(f"{v}subtitles=subs.srt{fdo}:force_style='{style}'[vs]")
         v = "[vs]"
     if progress and info["duration"] > 3:      # thin progress bar along the bottom
         fc.append(f"{v}drawbox=x=0:y=ih-10:w='iw*t/{info['duration']:.3f}':h=10:color=0x7C5CFF@0.95:t=fill[vp]")
@@ -2032,6 +2035,19 @@ def process(job, settings):
         dub = music = voices = new_music = None
         music_credit = ""
         has_subs = False
+        look = job.get("look") or {}
+        wants_caps = (look.get("cap") != "off") if look else bool(job.get("subtitles", True))
+        cap_style = look.get("cap") or ("clean" if settings.get("reel_captions") == "clean" else "bold")
+        if cap_style not in ("off", "bold", "clean"):           # a Google font look: download it once
+            try:
+                import scene_tools as ST
+                fd = ST.fetch_fonts(Path.home() / ".cache" / "urdu-fonts")
+                if fd:
+                    settings = dict(settings, _fontsdir=fd, _capfont=ST.CAP_STYLES[cap_style]["font"])
+                else:
+                    log("Caption font couldn't be downloaded; using the standard font")
+            except Exception as e:
+                log(f"Caption font skipped ({str(e)[:120]})")
         if pmode == "dub":
             style = settings.get("dub_style") or "characters"
             if any(sg["ur"] or sg["en"] for sg in segments) and not (use_ck and ck.get("stage") == "script"):
@@ -2047,7 +2063,7 @@ def process(job, settings):
                 dub = build_dub(segments, settings, info["duration"], work,
                                 vocals_wav=stems[0] if stems else None, style=style,
                                 music_wav=stems[1] if stems else None)
-            has_subs = write_srt(segments, work / "subs.srt") if job.get("subtitles", True) else False
+            has_subs = write_srt(segments, work / "subs.srt") if wants_caps else False
             if dub and stems and (settings.get("bg_mode") or "music") == "music":
                 music = stems[1]
         elif pmode == "edit":
@@ -2095,7 +2111,8 @@ def process(job, settings):
             log("Dialogue kept; old music replaced")
 
         logo = None
-        if settings.get("logo_url") and settings.get("watermark_mode") == "logo":
+        want_logo = bool(look.get("logo")) if "logo" in look else settings.get("watermark_mode") in ("logo", "both")
+        if settings.get("logo_url") and want_logo:
             r = requests.get(settings["logo_url"], timeout=60)
             r.raise_for_status()
             logo = work / ("logo" + Path(settings["logo_url"]).suffix)
@@ -2141,12 +2158,15 @@ def process(job, settings):
         subs_file = "subs.srt"
         if reel:
             import scene_tools as ST
-            want_hook = settings.get("reel_hook", True) and bool(hook)
+            want_hook = bool(look.get("hook", settings.get("reel_hook", True))) and bool(hook)
+            if not want_hook:
+                log("Hook text box: off for this video")
             if ST.write_reel_ass(segments, work / "subs.ass", hook if want_hook else "", info["duration"],
-                                 hook_full=bool(settings.get("reel_hook_full")),
-                                 captions=bool(job.get("subtitles", True)) and any(sg.get("en") for sg in segments),
+                                 hook_full=bool(look.get("hook_full", settings.get("reel_hook_full"))),
+                                 captions=wants_caps and any(sg.get("en") for sg in segments),
                                  highlight=(pmode != "dub"), keywords=keywords,
-                                 clean=(settings.get("reel_captions") == "clean")):
+                                 clean=(cap_style == "clean"), cap_style=cap_style,
+                                 cap_pos=look.get("cap_pos") or "lower", hook_style=look.get("hook_style") or "box"):
                 has_subs, subs_file = True, "subs.ass"
 
         log("Rendering video" + (" (converting to vertical for Shorts)" if make_vertical else ""))

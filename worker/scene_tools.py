@@ -449,10 +449,80 @@ def _ass_text(s):
     return s.replace("\\", "").replace("{", "(").replace("}", ")").replace("\n", " ")
 
 
+# Caption looks: font, size, bold, outline width, spacing, uppercase, highlight colour, base colour, box?
+CAP_STYLES = {
+    "bold":    dict(font="DejaVu Sans", size=78, bold=-1, outline=6, spacing=0, upper=True),
+    "anton":   dict(font="Anton", size=112, bold=0, outline=6, spacing=1, upper=True),
+    "bebas":   dict(font="Bebas Neue", size=118, bold=0, outline=5, spacing=3, upper=True),
+    "bangers": dict(font="Bangers", size=104, bold=0, outline=7, spacing=3, upper=True),
+    "archivo": dict(font="Archivo Black", size=80, bold=0, outline=6, spacing=0, upper=True),
+    "boxed":   dict(font="Poppins", size=70, bold=-1, outline=16, spacing=0, upper=False, box=True),
+    "neon":    dict(font="Poppins", size=78, bold=-1, outline=4, spacing=1, upper=True, neon=True),
+}
+CAP_FONT_FILES = {"Anton": "ofl/anton/Anton-Regular.ttf", "Bebas Neue": "ofl/bebasneue/BebasNeue-Regular.ttf",
+                  "Bangers": "ofl/bangers/Bangers-Regular.ttf", "Archivo Black": "ofl/archivoblack/ArchivoBlack-Regular.ttf",
+                  "Poppins": "ofl/poppins/Poppins-Bold.ttf"}
+HOOK_LOOKS = {   # text colour, box/outline colour, border style, outline width, shadow
+    "box":    ("&H00101010", "&H00FFFFFF", 3, 20, 0),
+    "yellow": ("&H00101010", "&H003FD2FF", 3, 20, 0),
+    "black":  ("&H00FFFFFF", "&H28000000", 3, 20, 0),
+    "text":   ("&H00FFFFFF", "&H00000000", 1, 6, 2),
+}
+
+
+def fetch_fonts(folder):
+    """Free Google Fonts (OFL) for the caption looks, downloaded once and cached. Returns the folder or None."""
+    import subprocess, shutil, urllib.request
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    need = [f for f in CAP_FONT_FILES.values() if not (folder / Path(f).name).exists()]
+    if not need:
+        return str(folder)
+    tmp = folder / "_gf"
+    try:                                   # 1) sparse git checkout (only these 5 files)
+        shutil.rmtree(tmp, ignore_errors=True)
+        subprocess.run(["git", "clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout",
+                        "https://github.com/google/fonts", str(tmp)], check=True, timeout=120)
+        subprocess.run(["git", "-C", str(tmp), "sparse-checkout", "set", "--no-cone", *need], check=True, timeout=60)
+        subprocess.run(["git", "-C", str(tmp), "checkout", "-q"], check=True, timeout=120)
+        for f in need:
+            if (tmp / f).exists():
+                shutil.copy(tmp / f, folder / Path(f).name)
+    except Exception:
+        pass
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    for f in need:                         # 2) direct download for anything still missing
+        dest = folder / Path(f).name
+        if not dest.exists():
+            try:
+                urllib.request.urlretrieve("https://github.com/google/fonts/raw/main/" + f, dest)
+                if dest.stat().st_size < 10000:
+                    dest.unlink()
+            except Exception:
+                pass
+    return str(folder) if any(folder.glob("*.ttf")) else None
+
+
 def write_reel_ass(segments, path, hook="", duration=0.0, hook_full=False, words=True, captions=True, highlight=True,
-                   keywords=None, clean=False):
-    """Big bold captions, 3 words at a time, the spoken word in yellow; optional hook line at the top."""
-    head = """[Script Info]
+                   keywords=None, clean=False, cap_style="bold", cap_pos="lower", hook_style="box"):
+    """Big captions, 3 words at a time, the spoken word highlighted; optional hook line at the top."""
+    if cap_style == "clean":
+        clean = True
+    cs_ = CAP_STYLES.get(cap_style) or CAP_STYLES["bold"]
+    align, mv = {"middle": (5, 0), "bottom": (2, 300)}.get(cap_pos, (2, 560))
+    calign, cmv = {"middle": (5, 0), "bottom": (2, 260)}.get(cap_pos, (2, 430))
+    if cs_.get("box"):
+        cap_line = (f"Style: Cap,{cs_['font']},{cs_['size']},&H00FFFFFF,&H00FFFFFF,&H40000000,&H40000000,{cs_['bold']},0,0,0,"
+                    f"100,100,{cs_['spacing']},0,3,{cs_['outline']},0,{align},70,70,{mv},1")
+    elif cs_.get("neon"):
+        cap_line = (f"Style: Cap,{cs_['font']},{cs_['size']},&H00FFFFFF,&H00FFFFFF,&H00FFE329,&H00FFE329,{cs_['bold']},0,0,0,"
+                    f"100,100,{cs_['spacing']},0,1,{cs_['outline']},0,{align},70,70,{mv},1")
+    else:
+        cap_line = (f"Style: Cap,{cs_['font']},{cs_['size']},&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,{cs_['bold']},0,0,0,"
+                    f"100,100,{cs_['spacing']},0,1,{cs_['outline']},2,{align},70,70,{mv},1")
+    hc, hb, hbs, ho, hs = HOOK_LOOKS.get(hook_style) or HOOK_LOOKS["box"]
+    head = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
 PlayResY: 1920
@@ -461,9 +531,9 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,DejaVu Sans,78,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,2,70,70,560,1
-Style: Clean,DejaVu Sans,54,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,0,0,0,0,100,100,0,0,1,2.2,3,2,90,90,430,1
-Style: Hook,DejaVu Sans,62,&H00101010,&H00101010,&H00FFFFFF,&H00FFFFFF,-1,0,0,0,100,100,0,0,3,20,0,8,90,90,230,1
+{cap_line}
+Style: Clean,DejaVu Sans,54,&H00FFFFFF,&H00FFFFFF,&H00000000,&H96000000,0,0,0,0,100,100,0,0,1,2.2,3,{calign},90,90,{cmv},1
+Style: Hook,DejaVu Sans,62,{hc},{hc},{hb},{hb},-1,0,0,0,100,100,0,0,{hbs},{ho},{hs},8,90,90,230,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -509,11 +579,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 chunk = ws[c:c + 3]
                 cs, ce = bounds[c], bounds[min(c + 3, len(ws))]
                 pop = "{\\fscx112\\fscy112\\t(0,90,\\fscx100\\fscy100)}"
+                nb = "{\\blur3}" if cs_.get("neon") else ""
                 if words and highlight:
                     for j in range(len(chunk)):
                         parts = []
                         for q, wd in enumerate(chunk):
-                            up = _ass_text(wd.upper())
+                            up = _ass_text(wd.upper() if cs_["upper"] else wd)
                             if q == j:
                                 parts.append("{\\c&H0000D7FF&}" + up + WHITE)
                             elif is_kw(wd):
@@ -521,9 +592,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                             else:
                                 parts.append(up)
                         ws_t, we_t = bounds[c + j], bounds[c + j + 1]
-                        ev.append(f"Dialogue: 0,{_ass_time(ws_t)},{_ass_time(we_t)},Cap,,0,0,0,,{pop if j == 0 else ''}{' '.join(parts)}")
+                        ev.append(f"Dialogue: 0,{_ass_time(ws_t)},{_ass_time(we_t)},Cap,,0,0,0,,{nb}{pop if j == 0 else ''}{' '.join(parts)}")
                 else:
-                    txt = " ".join(GREEN + _ass_text(wd.upper()) + WHITE if is_kw(wd) else _ass_text(wd.upper()) for wd in chunk)
-                    ev.append(f"Dialogue: 0,{_ass_time(cs)},{_ass_time(ce)},Cap,,0,0,0,,{pop}{txt}")
+                    cv = (lambda x: x.upper()) if cs_["upper"] else (lambda x: x)
+                    txt = " ".join(GREEN + _ass_text(cv(wd)) + WHITE if is_kw(wd) else _ass_text(cv(wd)) for wd in chunk)
+                    ev.append(f"Dialogue: 0,{_ass_time(cs)},{_ass_time(ce)},Cap,,0,0,0,,{nb}{pop}{txt}")
     Path(path).write_text(head + "\n".join(ev) + "\n", encoding="utf-8")
     return bool(ev)
