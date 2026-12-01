@@ -226,7 +226,11 @@ def gemini_client():
     if not GEMINI_KEY:
         return None
     from google import genai
-    return genai.Client(api_key=GEMINI_KEY)
+    try:                     # never wait more than 2 minutes for one answer (a busy Gemini can hang much longer)
+        from google.genai import types
+        return genai.Client(api_key=GEMINI_KEY, http_options=types.HttpOptions(timeout=120_000))
+    except Exception:
+        return genai.Client(api_key=GEMINI_KEY)
 
 
 # ---------------------------------------------------------------- AI providers with automatic fallback
