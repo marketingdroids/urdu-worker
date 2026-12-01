@@ -1334,6 +1334,72 @@ def write_srt(segments, path):
 QUALITY = {"high": ("medium", 17), "balanced": ("fast", 19), "fast": ("veryfast", 21)}
 
 
+WM_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+
+def wm_from_settings(settings):
+    """Older dashboards only send the plain settings."""
+    pos = settings.get("watermark_position") or "center"
+    return {"on": settings.get("watermark_mode") == "text", "text": settings.get("watermark_text") or "",
+            "pos": "center" if pos == "moving" else pos, "anim": "drift" if pos == "moving" else "still",
+            "op": float(settings.get("logo_opacity") or 0.75) * 100, "size": settings.get("watermark_size_pct") or 3.6,
+            "hex": "#ffffff", "style": "shadow"}
+
+
+def wm_filter(wm, w, h):
+    """ffmpeg drawtext for your channel name: place, opacity, colour, look and animation."""
+    if not wm or not wm.get("on"):
+        return None
+    text = str(wm.get("text") or "").strip()
+    if not text:
+        return None
+    op = min(1.0, max(0.05, float(wm.get("op") or 35) / 100))
+    size = max(16, int(min(w, h) * min(10.0, max(1.5, float(wm.get("size") or 3.6))) / 100))
+    m = max(12, int(min(w, h) * 0.04))
+    pos, anim = wm.get("pos") or "center", wm.get("anim") or "still"
+    spots = {
+        "center": ("(w-tw)/2", "(h-th)/2"),
+        "upper": ("(w-tw)/2", "h*0.22-th/2"),
+        "lower": ("(w-tw)/2", "h*0.70-th/2"),
+        "top-left": (f"{m}", f"{m}"), "top-right": (f"w-tw-{m}", f"{m}"),
+        "bottom-left": (f"{m}", f"h-th-{m}"), "bottom-right": (f"w-tw-{m}", f"h-th-{m}"),
+    }
+    x, y = spots.get(pos, spots["center"])
+    alpha = f"{op:.3f}"
+    PI = "3.14159"
+    if anim == "breathe":                 # slow fade between 35% and 100% of your opacity
+        alpha = f"{op:.3f}*(0.675+0.325*sin(2*{PI}*t/4))"
+    elif anim == "float":                 # gentle bob
+        y = f"{y}+h*0.018*sin(2*{PI}*t/3.5)"
+    elif anim == "drift":                 # wanders around the picture
+        x = f"(w-tw)/2+(w-tw)*0.42*sin(t/6.5)"
+        y = f"(h-th)/2+(h-th)*0.30*sin(t/9.3+1.2)"
+    elif anim == "sweep":                 # glides side to side
+        x = f"(w-tw)/2+(w-tw-2*{m})/2*sin(2*{PI}*t/12)"
+    elif anim == "hop":                   # fades out, reappears at the next spot, every 6 s
+        k = "mod(floor(t/6),4)"
+        x = f"if(eq({k},0),{m},if(eq({k},1),w-tw-{m},if(eq({k},2),w-tw-{m},{m})))"
+        y = f"if(eq({k},0),h*0.18,if(eq({k},1),h*0.18,if(eq({k},2),h*0.66,h*0.66)))"
+        p = "mod(t,6)"
+        alpha = f"{op:.3f}*min(1,min({p}/0.6,(6-{p})/0.6))"
+    elif anim == "flash":                 # 3 s on, 5 s off, with soft fades
+        p = "mod(t,8)"
+        alpha = f"{op:.3f}*if(lt({p},3),min(1,min({p}/0.4,(3-{p})/0.4)),0)"
+    elif anim == "pulse":                 # softly grows and shrinks (size changes each frame)
+        size = f"{size}*(1+0.08*sin(2*{PI}*t/2.5))"
+    hexc = str(wm.get("hex") or "#ffffff").lstrip("#")
+    hexc = hexc if len(hexc) == 6 and all(c in "0123456789abcdefABCDEF" for c in hexc) else "ffffff"
+    dark = "white" if hexc.lower() in ("111111", "000000") else "black"
+    style = wm.get("style") or "shadow"
+    look = {"shadow": f":shadowcolor={dark}@0.55:shadowx=2:shadowy=2",
+            "outline": f":borderw={max(2, int(min(w, h) * 0.003))}:bordercolor={dark}@0.75",
+            "box": f":box=1:boxcolor={dark}@{0.4 * op:.2f}:boxborderw={max(8, int(min(w, h) * 0.012))}",
+            "plain": ""}.get(style, "")
+    txt = text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\u2019").replace("%", "\\%")
+    return (f"drawtext=fontfile={WM_FONT}:text='{txt}':fontsize='{size}':fontcolor=0x{hexc}{look}"
+            f":alpha='{alpha}':x='{x}':y='{y}'")
+
+
 def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vertical=False,
            voices=None, new_music=None, subs_file="subs.srt", progress=False):
     w, h = info["width"] or 1280, info["height"] or 720
@@ -1411,25 +1477,10 @@ def render(src, info, dub, has_subs, logo, settings, work, music=None, make_vert
         fc.append(f"[{logo_idx}:v]scale={lw}:-1:flags=lanczos,format=rgba,colorchannelmixer=aa={op:.2f}[lg]")
         fc.append(f"{v}[lg]overlay={x}:{y}:shortest=1[vl]")
         v = "[vl]"
-    # Text watermark (e.g. "@YourChannel") instead of a logo picture
-    wm = (settings.get("watermark_text") or "").strip() if settings.get("watermark_mode") == "text" else ""
-    if wm:
-        size = max(18, int(min(w, h) * float(settings.get("watermark_size_pct") or 3.6) / 100))
-        op = min(1.0, max(0.1, float(settings.get("logo_opacity") or 0.75)))
-        m = max(12, int(min(w, h) * 0.035))
-        pos = settings.get("watermark_position") or settings.get("logo_position") or "top-left"
-        if pos == "center":            # over the middle of the picture: can't be cropped away
-            x, y = "(w-tw)/2", "(h-th)/2+h*0.06"
-        elif pos == "moving":          # drifts slowly around the picture: can't be blurred in one spot
-            x = "(w-tw)/2+w*0.22*sin(t/6.5)"
-            y = "(h-th)/2+h*0.14*sin(t/9.3+1.2)"
-        else:
-            x = f"{m}" if "left" in pos else f"w-tw-{m}"
-            y = f"{m}" if "top" in pos else f"h-th-{m}"
-        txt = wm.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\u2019").replace("%", "\\%")
-        font = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-        fc.append(f"{v}drawtext=fontfile={font}:text='{txt}':fontsize={size}:fontcolor=white@{op:.2f}:"
-                  f"shadowcolor=black@{op * 0.6:.2f}:shadowx=2:shadowy=2:x={x}:y={y}[vw]")
+    # Your channel name as text (e.g. "@YourChannel"), still or animated
+    wmf = wm_filter(settings.get("_wm") or wm_from_settings(settings), w, h)
+    if wmf:
+        fc.append(f"{v}{wmf}[vw]")
         v = "[vw]"
     if v == "[0:v]":
         fc.append("[0:v]null[vout]")
@@ -2044,7 +2095,7 @@ def process(job, settings):
             log("Dialogue kept; old music replaced")
 
         logo = None
-        if settings.get("logo_url") and settings.get("watermark_mode") != "text":
+        if settings.get("logo_url") and settings.get("watermark_mode") == "logo":
             r = requests.get(settings["logo_url"], timeout=60)
             r.raise_for_status()
             logo = work / ("logo" + Path(settings["logo_url"]).suffix)
@@ -2099,6 +2150,8 @@ def process(job, settings):
                 has_subs, subs_file = True, "subs.ass"
 
         log("Rendering video" + (" (converting to vertical for Shorts)" if make_vertical else ""))
+        if job.get("wm"):
+            settings = dict(settings, _wm=job["wm"])
         final, thumb = render(src, info, dub, has_subs, logo, settings, work, music, make_vertical,
                               voices=voices, new_music=new_music, subs_file=subs_file,
                               progress=reel and settings.get("reel_progress", True))
