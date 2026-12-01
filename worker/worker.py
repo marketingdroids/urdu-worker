@@ -269,14 +269,25 @@ def _note(service, what):
         USED[what] = service
 
 
+GEMINI_BUSY_UNTIL = [0.0]   # when Gemini is overloaded, skip it for 10 minutes instead of waiting
+
+
+def _is_busy(msg):
+    m = str(msg).lower()
+    return any(k in m for k in ("503", "unavailable", "overloaded", "high demand", "timed out", "timeout",
+                                "deadline", "500 internal", "502", "504"))
+
+
 def gemini_json(client, contents, schema_hint):
-    """Gemini call returning JSON. Raises LimitReached when the free limit is used up."""
+    """Gemini call returning JSON. Raises LimitReached when Gemini is out of quota or busy,
+    so the caller switches straight to the backup AI (Groq / OpenRouter) instead of waiting."""
     if client is None or "gemini" in EXHAUSTED:
         raise LimitReached("Gemini not available")
+    if time.time() < GEMINI_BUSY_UNTIL[0]:
+        raise LimitReached("Gemini busy (skipping for a few minutes)")
     from google.genai import types
-    last, limits = None, 0
-    for attempt in range(5):
-        model = GEMINI_MODEL if attempt < 3 else FALLBACK_MODEL
+    last = None
+    for attempt, model in enumerate([GEMINI_MODEL, FALLBACK_MODEL, GEMINI_MODEL]):
         try:
             resp = client.models.generate_content(
                 model=model, contents=contents,
@@ -289,19 +300,20 @@ def gemini_json(client, contents, schema_hint):
         except Exception as e:
             last = e
             msg = str(e)
-            if _is_limit(msg):
-                limits += 1
-                if limits >= 2:
-                    EXHAUSTED.add("gemini")
-                    log("Gemini limit reached: switching to backup AI for the rest of this run")
-                    raise LimitReached(msg)
-                log(f"Gemini busy ({msg[:120]}); waiting 25s")
-                time.sleep(25)
-            else:
-                log(f"Gemini error on {model}: {msg[:200]}; retrying")
-                time.sleep(8)
+            if _is_limit(msg):                         # free quota used up: no point waiting
+                EXHAUSTED.add("gemini")
+                log("Gemini limit reached: switching to backup AI for the rest of this run")
+                raise LimitReached(msg)
+            if _is_busy(msg):
+                if model == GEMINI_MODEL and attempt == 0:
+                    log(f"Gemini {model} busy; trying {FALLBACK_MODEL}")
+                    continue
+                GEMINI_BUSY_UNTIL[0] = time.time() + 600
+                log("Gemini is overloaded right now: using the backup AI for the next 10 minutes")
+                raise LimitReached(msg)
+            log(f"Gemini error on {model}: {msg[:200]}; retrying")
+            time.sleep(3)
     raise RuntimeError(f"Gemini failed: {last}")
-
 
 def _openai_chat(name, url, key, model, prompt, extra_headers=None, timeout=180):
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
