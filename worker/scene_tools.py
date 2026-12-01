@@ -471,36 +471,35 @@ HOOK_LOOKS = {   # text colour, box/outline colour, border style, outline width,
 
 
 def fetch_fonts(folder):
-    """Free Google Fonts (OFL) for the caption looks, downloaded once and cached. Returns the folder or None."""
+    """Free Google Fonts (OFL) for the caption looks, downloaded once. Returns the folder or None."""
     import subprocess, shutil, urllib.request
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     need = [f for f in CAP_FONT_FILES.values() if not (folder / Path(f).name).exists()]
-    if not need:
-        return str(folder)
-    tmp = folder / "_gf"
-    try:                                   # 1) sparse git checkout (only these 5 files)
-        shutil.rmtree(tmp, ignore_errors=True)
-        subprocess.run(["git", "clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout",
-                        "https://github.com/google/fonts", str(tmp)], check=True, timeout=120)
-        subprocess.run(["git", "-C", str(tmp), "sparse-checkout", "set", "--no-cone", *need], check=True, timeout=60)
-        subprocess.run(["git", "-C", str(tmp), "checkout", "-q"], check=True, timeout=120)
-        for f in need:
-            if (tmp / f).exists():
-                shutil.copy(tmp / f, folder / Path(f).name)
-    except Exception:
-        pass
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-    for f in need:                         # 2) direct download for anything still missing
+    for f in need:                         # 1) direct download: 5 small files, a couple of seconds
         dest = folder / Path(f).name
-        if not dest.exists():
-            try:
-                urllib.request.urlretrieve("https://github.com/google/fonts/raw/main/" + f, dest)
-                if dest.stat().st_size < 10000:
-                    dest.unlink()
-            except Exception:
-                pass
+        try:
+            urllib.request.urlretrieve("https://github.com/google/fonts/raw/main/" + f, dest)
+            if dest.stat().st_size < 10000:
+                dest.unlink()
+        except Exception:
+            dest.unlink(missing_ok=True)
+    need = [f for f in CAP_FONT_FILES.values() if not (folder / Path(f).name).exists()]
+    if need:                               # 2) slower fallback, only if the direct download failed
+        tmp = folder / "_gf"
+        try:
+            shutil.rmtree(tmp, ignore_errors=True)
+            subprocess.run(["git", "clone", "-q", "--depth", "1", "--filter=blob:none", "--no-checkout",
+                            "https://github.com/google/fonts", str(tmp)], check=True, timeout=90)
+            subprocess.run(["git", "-C", str(tmp), "sparse-checkout", "set", "--no-cone", *need], check=True, timeout=60)
+            subprocess.run(["git", "-C", str(tmp), "checkout", "-q"], check=True, timeout=90)
+            for f in need:
+                if (tmp / f).exists():
+                    shutil.copy(tmp / f, folder / Path(f).name)
+        except Exception:
+            pass
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
     return str(folder) if any(folder.glob("*.ttf")) else None
 
 
